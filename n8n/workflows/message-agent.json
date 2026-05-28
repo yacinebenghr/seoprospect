@@ -1,0 +1,154 @@
+{
+  "id": "message-agent",
+  "name": "Message Generation Agent",
+  "nodes": [
+    {
+      "id": "webhook-trigger",
+      "name": "Webhook Trigger",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 1,
+      "position": [200, 300],
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "message-agent",
+        "responseMode": "onReceived",
+        "responseData": "firstEntryJson"
+      }
+    },
+    {
+      "id": "get-lead",
+      "name": "Get Lead",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [440, 300],
+      "parameters": {
+        "method": "GET",
+        "url": "={{ $env.BACKEND_URL || 'http://backend:4000' }}/leads/{{ $json.body.leadId }}",
+        "headers": {
+          "parameters": [
+            { "name": "x-webhook-secret", "value": "={{ $env.N8N_WEBHOOK_SECRET }}" }
+          ]
+        }
+      }
+    },
+    {
+      "id": "get-audit",
+      "name": "Get Audit",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [680, 300],
+      "parameters": {
+        "method": "GET",
+        "url": "={{ $env.BACKEND_URL || 'http://backend:4000' }}/audits/{{ $node['webhook-trigger'].json.body.auditId }}",
+        "headers": {
+          "parameters": [
+            { "name": "x-webhook-secret", "value": "={{ $env.N8N_WEBHOOK_SECRET }}" }
+          ]
+        },
+        "options": {
+          "response": {
+            "response": {
+              "neverError": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "claude-messages",
+      "name": "Claude Message Generation",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [920, 300],
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.anthropic.com/v1/messages",
+        "headers": {
+          "parameters": [
+            { "name": "x-api-key", "value": "={{ $env.CLAUDE_API_KEY }}" },
+            { "name": "anthropic-version", "value": "2023-06-01" },
+            { "name": "content-type", "value": "application/json" }
+          ]
+        },
+        "body": {
+          "mode": "raw",
+          "rawParameter": "={\n  \"model\": \"claude-sonnet-4-20250514\",\n  \"max_tokens\": 3000,\n  \"messages\": [{\n    \"role\": \"user\",\n    \"content\": \"Generate a 4-part email outreach sequence for an SEO agency contacting {{ $node['get-lead'].json.companyName }}.\\n\\nCompany: {{ $node['get-lead'].json.companyName }}\\nWebsite: {{ $node['get-lead'].json.website }}\\nNiche: {{ $node['get-lead'].json.niche || 'Unknown' }}\\nContact: {{ $node['get-lead'].json.contactName || 'the team' }}\\nTone: {{ $node['webhook-trigger'].json.body.tone || 'PROFESSIONAL' }}\\n{{ $node['get-audit'].json.salesAngle ? 'SEO Sales Angle: ' + $node['get-audit'].json.salesAngle : '' }}\\n{{ $node['get-audit'].json.seoScore ? 'SEO Score: ' + $node['get-audit'].json.seoScore + '/100' : '' }}\\n\\nReturn JSON only (no markdown):\\n{\\\"subject\\\": \\\"string\\\",\\\"firstMessage\\\": \\\"string - personalized cold email (150-200 words)\\\",\\\"followUp1\\\": \\\"string - follow-up after 3 days (80-100 words)\\\",\\\"followUp2\\\": \\\"string - follow-up after 7 days (60-80 words)\\\",\\\"finalFollowUp\\\": \\\"string - final follow-up after 14 days (50-70 words)\\\"}\"\n  }]\n}"
+        }
+      }
+    },
+    {
+      "id": "validate-messages",
+      "name": "Validate Messages",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1160, 300],
+      "parameters": {
+        "jsCode": "const response = $json;\nconst content = response.content?.[0]?.text || '{}';\nlet parsed;\ntry {\n  parsed = JSON.parse(content);\n} catch (e) {\n  const match = content.match(/\\{[\\s\\S]*\\}/);\n  if (match) {\n    try { parsed = JSON.parse(match[0]); } catch { parsed = {}; }\n  } else {\n    parsed = {};\n  }\n}\n\nconst trigger = $node['webhook-trigger'].json.body;\n\nreturn [{ json: {\n  leadId: trigger.leadId,\n  workflowRunId: $execution.id,\n  status: 'DONE',\n  tone: trigger.tone || 'PROFESSIONAL',\n  subject: parsed.subject || 'SEO Opportunities for Your Business',\n  firstMessage: parsed.firstMessage || '',\n  followUp1: parsed.followUp1 || '',\n  followUp2: parsed.followUp2 || '',\n  finalFollowUp: parsed.finalFollowUp || ''\n}}];"
+      }
+    },
+    {
+      "id": "callback-backend",
+      "name": "Callback Backend",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [1400, 300],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.BACKEND_URL || 'http://backend:4000' }}/workflows/callback/message",
+        "headers": {
+          "parameters": [
+            { "name": "x-webhook-secret", "value": "={{ $env.N8N_WEBHOOK_SECRET }}" },
+            { "name": "content-type", "value": "application/json" }
+          ]
+        },
+        "body": {
+          "mode": "raw",
+          "rawParameter": "={{ JSON.stringify($json) }}"
+        }
+      }
+    },
+    {
+      "id": "error-trigger",
+      "name": "Error Trigger",
+      "type": "n8n-nodes-base.errorTrigger",
+      "typeVersion": 1,
+      "position": [200, 520],
+      "parameters": {}
+    },
+    {
+      "id": "callback-failed",
+      "name": "Callback Failed",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [440, 520],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.BACKEND_URL || 'http://backend:4000' }}/workflows/callback/message",
+        "headers": {
+          "parameters": [
+            { "name": "x-webhook-secret", "value": "={{ $env.N8N_WEBHOOK_SECRET }}" },
+            { "name": "content-type", "value": "application/json" }
+          ]
+        },
+        "body": {
+          "mode": "raw",
+          "rawParameter": "={\"leadId\": \"{{ $json.execution.data.resultData.runData['webhook-trigger']?.[0]?.data?.main?.[0]?.[0]?.json?.body?.leadId }}\", \"status\": \"FAILED\", \"error\": \"{{ $json.error.message }}\"}"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "webhook-trigger": { "main": [[{ "node": "get-lead", "type": "main", "index": 0 }]] },
+    "get-lead": { "main": [[{ "node": "get-audit", "type": "main", "index": 0 }]] },
+    "get-audit": { "main": [[{ "node": "claude-messages", "type": "main", "index": 0 }]] },
+    "claude-messages": { "main": [[{ "node": "validate-messages", "type": "main", "index": 0 }]] },
+    "validate-messages": { "main": [[{ "node": "callback-backend", "type": "main", "index": 0 }]] },
+    "error-trigger": { "main": [[{ "node": "callback-failed", "type": "main", "index": 0 }]] }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner"
+  },
+  "staticData": null
+}

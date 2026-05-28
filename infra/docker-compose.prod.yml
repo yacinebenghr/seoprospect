@@ -1,0 +1,106 @@
+version: '3.9'
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: always
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-seoprospect}
+      POSTGRES_USER: ${POSTGRES_USER:-seoprospect}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?error}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U ${POSTGRES_USER:-seoprospect}']
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - backend
+
+  n8n:
+    image: n8nio/n8n:latest
+    restart: always
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DB_TYPE: postgresdb
+      DB_POSTGRESDB_HOST: postgres
+      DB_POSTGRESDB_PORT: 5432
+      DB_POSTGRESDB_DATABASE: n8n
+      DB_POSTGRESDB_USER: ${POSTGRES_USER:-seoprospect}
+      DB_POSTGRESDB_PASSWORD: ${POSTGRES_PASSWORD:?error}
+      N8N_BASIC_AUTH_ACTIVE: 'true'
+      N8N_BASIC_AUTH_USER: ${N8N_USER:?error}
+      N8N_BASIC_AUTH_PASSWORD: ${N8N_PASSWORD:?error}
+      N8N_HOST: ${N8N_HOST:-localhost}
+      WEBHOOK_URL: ${N8N_WEBHOOK_URL:?error}
+    volumes:
+      - n8n_data:/home/node/.n8n
+    networks:
+      - backend
+
+  backend:
+    build:
+      context: ..
+      dockerfile: apps/backend/Dockerfile
+    restart: always
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-seoprospect}:${POSTGRES_PASSWORD:?error}@postgres:5432/${POSTGRES_DB:-seoprospect}
+      JWT_SECRET: ${JWT_SECRET:?error}
+      N8N_BASE_URL: http://n8n:5678
+      N8N_WEBHOOK_SECRET: ${N8N_WEBHOOK_SECRET:?error}
+      CLAUDE_API_KEY: ${CLAUDE_API_KEY:?error}
+      PAGESPEED_API_KEY: ${PAGESPEED_API_KEY:-}
+      SENDGRID_API_KEY: ${SENDGRID_API_KEY:?error}
+      SENDGRID_FROM_EMAIL: ${SENDGRID_FROM_EMAIL:?error}
+      SENDGRID_WEBHOOK_PUBLIC_KEY: ${SENDGRID_WEBHOOK_PUBLIC_KEY:-}
+      SUPABASE_SERVICE_ROLE_KEY: ${SUPABASE_SERVICE_ROLE_KEY:?error}
+      CORS_ORIGIN: ${CORS_ORIGIN:?error}
+    networks:
+      - backend
+
+  frontend:
+    build:
+      context: ..
+      dockerfile: apps/frontend/Dockerfile
+    restart: always
+    depends_on:
+      - backend
+    environment:
+      NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:?error}
+      NEXT_PUBLIC_SUPABASE_URL: ${NEXT_PUBLIC_SUPABASE_URL:?error}
+      NEXT_PUBLIC_SUPABASE_ANON_KEY: ${NEXT_PUBLIC_SUPABASE_ANON_KEY:?error}
+    networks:
+      - backend
+      - frontend
+
+  nginx:
+    image: nginx:alpine
+    restart: always
+    depends_on:
+      - frontend
+      - backend
+    ports:
+      - '80:80'
+      - '443:443'
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./ssl:/etc/nginx/ssl:ro
+    networks:
+      - backend
+      - frontend
+
+volumes:
+  postgres_data:
+  n8n_data:
+
+networks:
+  backend:
+    driver: bridge
+  frontend:
+    driver: bridge

@@ -1,0 +1,25 @@
+import { Module } from '@nestjs/common';
+import { TypeOrmModule } from '@nestjs/typeorm';
+import { OutreachEmail } from '@/database/entities/outreach-email.entity';
+import { FollowUp } from '@/database/entities/follow-up.entity';
+import { InboundEmail } from '@/database/entities/inbound-email.entity';
+import { Lead } from '@/database/entities/lead.entity';
+import { Message } from '@/database/entities/message.entity';
+import { LeadsModule } from '@/modules/leads/leads.module';
+import { PipelineModule } from '@/modules/pipeline/pipeline.module';
+import { OutreachController } from './outreach.controller';
+import { OutreachService } from './outreach.service';
+import { InboundController } from './inbound.controller';
+import { InboundService } from './inbound.service';
+
+@Module({
+  imports: [
+    TypeOrmModule.forFeature([OutreachEmail, FollowUp, InboundEmail, Lead, Message]),
+    LeadsModule,
+    PipelineModule,
+  ],
+  controllers: [OutreachController, InboundController],
+  providers: [OutreachService, InboundService],
+  exports: [OutreachService, InboundService],
+})
+export class OutreachModule {}
