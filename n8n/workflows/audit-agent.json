@@ -1,0 +1,156 @@
+{
+  "id": "audit-agent",
+  "name": "SEO Audit Agent",
+  "nodes": [
+    {
+      "id": "webhook-trigger",
+      "name": "Webhook Trigger",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 1,
+      "position": [200, 300],
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "audit-agent",
+        "responseMode": "onReceived",
+        "responseData": "firstEntryJson"
+      }
+    },
+    {
+      "id": "fetch-homepage",
+      "name": "Fetch Homepage",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [440, 300],
+      "parameters": {
+        "method": "GET",
+        "url": "={{ $json.body.website }}",
+        "options": {
+          "timeout": 15000,
+          "allowUnauthorizedCerts": true
+        }
+      }
+    },
+    {
+      "id": "pagespeed-api",
+      "name": "PageSpeed API",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [680, 300],
+      "parameters": {
+        "method": "GET",
+        "url": "=https://www.googleapis.com/pagespeedonline/v5/runPagespeed?url={{ encodeURIComponent($node['webhook-trigger'].json.body.website) }}&strategy=mobile&key={{ $env.PAGESPEED_API_KEY }}",
+        "options": {
+          "timeout": 30000
+        }
+      }
+    },
+    {
+      "id": "clean-html",
+      "name": "Clean HTML",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [920, 300],
+      "parameters": {
+        "jsCode": "const html = $node['fetch-homepage'].json.data || '';\nconst pagespeed = $node['pagespeed-api'].json;\nconst website = $node['webhook-trigger'].json.body.website;\nconst leadId = $node['webhook-trigger'].json.body.leadId;\nconst auditId = $node['webhook-trigger'].json.body.auditId;\n\n// Extract text content for Claude\nconst textContent = html\n  .replace(/<script[^>]*>.*?<\\/script>/gis, '')\n  .replace(/<style[^>]*>.*?<\\/style>/gis, '')\n  .replace(/<[^>]+>/g, ' ')\n  .replace(/\\s+/g, ' ')\n  .trim()\n  .substring(0, 3000);\n\nconst lcp = pagespeed?.lighthouseResult?.audits?.['largest-contentful-paint']?.displayValue || 'N/A';\nconst fid = pagespeed?.lighthouseResult?.audits?.['total-blocking-time']?.displayValue || 'N/A';\nconst cls = pagespeed?.lighthouseResult?.audits?.['cumulative-layout-shift']?.displayValue || 'N/A';\nconst score = Math.round((pagespeed?.lighthouseResult?.categories?.performance?.score || 0) * 100);\n\nreturn [{ json: { website, leadId, auditId, textContent, pagespeedScore: score, lcp, fid, cls, rawPagespeedData: pagespeed } }];"
+      }
+    },
+    {
+      "id": "claude-audit",
+      "name": "Claude SEO Analysis",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [1160, 300],
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.anthropic.com/v1/messages",
+        "headers": {
+          "parameters": [
+            { "name": "x-api-key", "value": "={{ $env.CLAUDE_API_KEY }}" },
+            { "name": "anthropic-version", "value": "2023-06-01" },
+            { "name": "content-type", "value": "application/json" }
+          ]
+        },
+        "body": {
+          "mode": "raw",
+          "rawParameter": "={\n  \"model\": \"claude-sonnet-4-20250514\",\n  \"max_tokens\": 2000,\n  \"messages\": [{\n    \"role\": \"user\",\n    \"content\": \"Analyze this website for SEO issues and opportunities.\\n\\nWebsite: {{ $json.website }}\\nPageSpeed Score: {{ $json.pagespeedScore }}/100\\nLCP: {{ $json.lcp }}, TBT: {{ $json.fid }}, CLS: {{ $json.cls }}\\n\\nPage content snippet:\\n{{ $json.textContent }}\\n\\nReturn a JSON object with this exact structure (no markdown, pure JSON):\\n{\\\"seoScore\\\": <number 0-100>,\\\"issues\\\": [{\\\"category\\\": \\\"Performance|Content|Technical|UX\\\",\\\"severity\\\": \\\"critical|warning|info\\\",\\\"title\\\": \\\"string\\\",\\\"description\\\": \\\"string\\\",\\\"recommendation\\\": \\\"string\\\"}],\\\"quickWins\\\": [{\\\"title\\\": \\\"string\\\",\\\"impact\\\": \\\"high|medium|low\\\",\\\"effort\\\": \\\"easy|moderate|hard\\\",\\\"description\\\": \\\"string\\\"}],\\\"salesAngle\\\": \\\"string - one compelling sentence for an outreach email\\\",\\\"summary\\\": \\\"string - 2-3 sentence executive summary\\\"}\"\n  }]\n}"
+        }
+      }
+    },
+    {
+      "id": "validate-claude-response",
+      "name": "Validate Claude Response",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1400, 300],
+      "parameters": {
+        "jsCode": "const response = $json;\nconst content = response.content?.[0]?.text || '{}';\nlet parsed;\ntry {\n  parsed = JSON.parse(content);\n} catch (e) {\n  // Attempt to extract JSON from response\n  const match = content.match(/\\{[\\s\\S]*\\}/);\n  if (match) {\n    try { parsed = JSON.parse(match[0]); } catch { parsed = {}; }\n  } else {\n    parsed = {};\n  }\n}\n\nconst trigger = $node['webhook-trigger'].json.body;\nconst cleaned = $node['clean-html'].json;\n\nreturn [{ json: {\n  leadId: trigger.leadId,\n  auditId: trigger.auditId,\n  seoScore: parsed.seoScore || cleaned.pagespeedScore || 0,\n  issues: parsed.issues || [],\n  quickWins: parsed.quickWins || [],\n  salesAngle: parsed.salesAngle || '',\n  summary: parsed.summary || '',\n  rawPagespeedData: cleaned.rawPagespeedData || {},\n  status: 'DONE'\n}}];"
+      }
+    },
+    {
+      "id": "callback-backend",
+      "name": "Callback Backend",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [1640, 300],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.BACKEND_URL || 'http://backend:4000' }}/workflows/callback/audit",
+        "headers": {
+          "parameters": [
+            { "name": "x-webhook-secret", "value": "={{ $env.N8N_WEBHOOK_SECRET }}" },
+            { "name": "content-type", "value": "application/json" }
+          ]
+        },
+        "body": {
+          "mode": "raw",
+          "rawParameter": "={{ JSON.stringify($json) }}"
+        }
+      }
+    },
+    {
+      "id": "error-trigger",
+      "name": "Error Trigger",
+      "type": "n8n-nodes-base.errorTrigger",
+      "typeVersion": 1,
+      "position": [200, 520],
+      "parameters": {}
+    },
+    {
+      "id": "callback-failed",
+      "name": "Callback Failed",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [440, 520],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.BACKEND_URL || 'http://backend:4000' }}/workflows/callback/audit",
+        "headers": {
+          "parameters": [
+            { "name": "x-webhook-secret", "value": "={{ $env.N8N_WEBHOOK_SECRET }}" },
+            { "name": "content-type", "value": "application/json" }
+          ]
+        },
+        "body": {
+          "mode": "raw",
+          "rawParameter": "={\"leadId\": \"{{ $json.execution.data.resultData.runData['webhook-trigger']?.[0]?.data?.main?.[0]?.[0]?.json?.body?.leadId }}\", \"auditId\": \"{{ $json.execution.data.resultData.runData['webhook-trigger']?.[0]?.data?.main?.[0]?.[0]?.json?.body?.auditId }}\", \"status\": \"FAILED\", \"error\": \"{{ $json.error.message }}\"}"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "webhook-trigger": { "main": [[{ "node": "fetch-homepage", "type": "main", "index": 0 }]] },
+    "fetch-homepage": { "main": [[{ "node": "pagespeed-api", "type": "main", "index": 0 }]] },
+    "pagespeed-api": { "main": [[{ "node": "clean-html", "type": "main", "index": 0 }]] },
+    "clean-html": { "main": [[{ "node": "claude-audit", "type": "main", "index": 0 }]] },
+    "claude-audit": { "main": [[{ "node": "validate-claude-response", "type": "main", "index": 0 }]] },
+    "validate-claude-response": { "main": [[{ "node": "callback-backend", "type": "main", "index": 0 }]] },
+    "error-trigger": { "main": [[{ "node": "callback-failed", "type": "main", "index": 0 }]] }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner",
+    "errorWorkflow": ""
+  },
+  "staticData": null
+}
