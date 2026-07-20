@@ -2,12 +2,19 @@ import { Injectable, Logger } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { ConfigService } from '@nestjs/config';
-import fetch from 'node-fetch';
+import * as nodemailer from 'nodemailer';
 import { Audit } from '@/database/entities/audit.entity';
 import { Message } from '@/database/entities/message.entity';
 import { Lead } from '@/database/entities/lead.entity';
+import { FollowUp } from '@/database/entities/follow-up.entity';
+import { OutreachEmail } from '@/database/entities/outreach-email.entity';
+import { User } from '@/database/entities/user.entity';
 import {
   AuditStatusEntity,
+  DeliveryStatus,
+  FollowUpStatus,
+  FollowUpType,
+  MessageStatusEntity,
   PipelineStatusEntity,
   ToneEntity,
   TriggeredByEntity,
@@ -29,42 +36,60 @@ export class DirectProcessorService {
     @InjectRepository(Audit) private readonly auditRepo: Repository<Audit>,
     @InjectRepository(Message) private readonly messageRepo: Repository<Message>,
     @InjectRepository(Lead) private readonly leadRepo: Repository<Lead>,
+    @InjectRepository(FollowUp) private readonly followUpRepo: Repository<FollowUp>,
+    @InjectRepository(OutreachEmail) private readonly outreachEmailRepo: Repository<OutreachEmail>,
+    @InjectRepository(User) private readonly userRepo: Repository<User>,
     private readonly pipelineService: PipelineService,
     private readonly config: ConfigService<AppConfig>,
   ) {}
 
   private async callClaude(prompt: string): Promise<string> {
-    const claudeApiKey = this.config.get<AppConfig['claude']>('claude' as keyof AppConfig)?.apiKey;
+    const claudeApiKey = this.config.get('claude', { infer: true })?.apiKey;
     if (!claudeApiKey) throw new Error('CLAUDE_API_KEY not configured');
 
-    const res = await fetch('https://api.anthropic.com/v1/messages', {
-      method: 'POST',
-      headers: {
-        'x-api-key': claudeApiKey,
-        'anthropic-version': '2023-06-01',
-        'content-type': 'application/json',
-      },
-      body: JSON.stringify({
-        model: 'claude-sonnet-4-20250514',
-        max_tokens: 2000,
-        messages: [{ role: 'user', content: prompt }],
-      }),
-    });
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 120_000);
 
-    if (!res.ok) {
-      const txt = await res.text().catch(() => '');
-      throw new Error(`Claude API error ${res.status}: ${txt}`);
+    try {
+      const res = await fetch('https://api.anthropic.com/v1/messages', {
+        method: 'POST',
+        headers: {
+          'x-api-key': claudeApiKey,
+          'anthropic-version': '2023-06-01',
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({
+          model: 'claude-sonnet-4-6',
+          max_tokens: 2000,
+          messages: [{ role: 'user', content: prompt }],
+        }),
+        signal: controller.signal,
+      });
+
+      if (!res.ok) {
+        const txt = await res.text().catch(() => '');
+        throw new Error(`Claude API error ${res.status}: ${txt}`);
+      }
+
+      const data = (await res.json()) as ClaudeMessage;
+      return data.content?.[0]?.text ?? '';
+    } finally {
+      clearTimeout(timeout);
     }
-
-    const data = (await res.json()) as ClaudeMessage;
-    return data.content?.[0]?.text ?? '';
   }
 
   private parseJsonSafe(text: string): Record<string, unknown> {
+    // Strip markdown code fences if present
+    const stripped = text
+      .replace(/^```(?:json)?\s*/im, '')
+      .replace(/\s*```\s*$/im, '')
+      .trim();
+
     try {
-      return JSON.parse(text) as Record<string, unknown>;
+      return JSON.parse(stripped) as Record<string, unknown>;
     } catch {
-      const match = text.match(/\{[\s\S]*\}/);
+      // Try extracting the first JSON object
+      const match = stripped.match(/\{[\s\S]*\}/);
       if (match) {
         try {
           return JSON.parse(match[0]) as Record<string, unknown>;
@@ -92,7 +117,12 @@ export class DirectProcessorService {
     // 1. Fetch homepage HTML (best-effort)
     let textContent = '';
     try {
-      const pageRes = await fetch(website, { timeout: 15000 } as Parameters<typeof fetch>[1]);
+      const controller = new AbortController();
+      const t = setTimeout(() => controller.abort(), 15_000);
+      const pageRes = await fetch(website.startsWith('http') ? website : `https://${website}`, {
+        signal: controller.signal,
+      });
+      clearTimeout(t);
       const html = await pageRes.text();
       textContent = html
         .replace(/<script[^>]*>[\s\S]*?<\/script>/gi, '')
@@ -105,15 +135,18 @@ export class DirectProcessorService {
       this.logger.warn(`Could not fetch ${website}: ${String(e)}`);
     }
 
-    // 2. PageSpeed API (best-effort, works without API key for ~daily limit)
+    // 2. PageSpeed API (best-effort)
     let pagespeedScore = 0;
     let lcp = 'N/A';
     let tbt = 'N/A';
     let cls = 'N/A';
     try {
-      const pagespeedApiKey = this.config.get<AppConfig['pagespeed']>('pagespeed' as keyof AppConfig)?.apiKey ?? '';
+      const pagespeedApiKey = this.config.get('pagespeed', { infer: true })?.apiKey ?? '';
       const psUrl = `https://www.googleapis.com/pagespeedonline/v5/runPagespeed?url=${encodeURIComponent(website)}&strategy=mobile${pagespeedApiKey ? `&key=${pagespeedApiKey}` : ''}`;
-      const psRes = await fetch(psUrl, { timeout: 30000 } as Parameters<typeof fetch>[1]);
+      const controller = new AbortController();
+      const t = setTimeout(() => controller.abort(), 30_000);
+      const psRes = await fetch(psUrl, { signal: controller.signal });
+      clearTimeout(t);
       if (psRes.ok) {
         const ps = (await psRes.json()) as Record<string, unknown>;
         const lr = (ps.lighthouseResult as Record<string, unknown>) ?? {};
@@ -129,6 +162,10 @@ export class DirectProcessorService {
     }
 
     // 3. Call Claude
+    // IMPORTANT : le produit est 100 % francophone — le rapport (summary, issues,
+    // quickWins) est affiché dans l'app ET dans le rapport public partagé au
+    // prospect, et le salesAngle est inséré dans les emails de prospection.
+    // Tout le contenu rédactionnel doit donc être généré en français.
     const prompt = `Analyze this website for SEO issues and opportunities.
 
 Website: ${website}
@@ -138,10 +175,13 @@ LCP: ${lcp}, TBT: ${tbt}, CLS: ${cls}
 Page content snippet:
 ${textContent || '(could not fetch page content)'}
 
-Return a JSON object with this exact structure (no markdown, pure JSON):
-{"seoScore": <number 0-100>,"issues": [{"category": "Performance|Content|Technical|UX","severity": "critical|warning|info","title": "string","description": "string","recommendation": "string"}],"quickWins": [{"title": "string","impact": "high|medium|low","effort": "easy|moderate|hard","description": "string"}],"salesAngle": "string - one compelling sentence for an outreach email","summary": "string - 2-3 sentence executive summary"}`;
+CRITICAL: Write ALL user-facing text (titles, descriptions, recommendations, salesAngle, summary) in FRENCH. The report is shown to French-speaking business owners. Keep the JSON keys and enum values (category, severity, impact, effort) in English exactly as specified.
+
+Return ONLY a JSON object with this exact structure (no markdown, no code fences, pure JSON):
+{"seoScore": <number 0-100>,"issues": [{"category": "Performance|Content|Technical|UX","severity": "critical|warning|info","title": "string (French)","description": "string (French)","recommendation": "string (French)"}],"quickWins": [{"title": "string (French)","impact": "high|medium|low","effort": "easy|moderate|hard","description": "string (French)"}],"salesAngle": "string - one compelling sentence in French for an outreach email","summary": "string - 2-3 sentence executive summary in French"}`;
 
     const raw = await this.callClaude(prompt);
+    this.logger.debug(`Claude raw response (audit): ${raw.substring(0, 200)}`);
     const parsed = this.parseJsonSafe(raw);
 
     audit.status = AuditStatusEntity.DONE;
@@ -157,27 +197,29 @@ Return a JSON object with this exact structure (no markdown, pure JSON):
       leadId,
       PipelineStatusEntity.AUDIT_READY,
       TriggeredByEntity.WORKFLOW,
-      'Audit completed',
+      'Audit terminé',
     );
 
     this.logger.log(`Audit ${auditId} completed, SEO score: ${audit.seoScore}`);
   }
 
   async processMessage(item: WorkflowQueue): Promise<void> {
-    const { leadId, auditId, tone } = item.payload as {
+    const { messageId, leadId, auditId, tone } = item.payload as {
+      messageId: string;
       leadId: string;
       auditId?: string;
       tone?: string;
     };
 
-    // Get lead data
+    const message = await this.messageRepo.findOne({ where: { id: messageId } });
+    if (!message) throw new Error(`Message ${messageId} not found`);
+
     const lead = await this.leadRepo.findOne({ where: { id: leadId } });
     const companyName = lead?.companyName ?? 'the company';
     const website = lead?.website ?? '';
     const niche = lead?.niche ?? 'digital business';
-    const contactName = lead?.contactName ?? 'the team';
+    const contactName = lead?.contactName ?? '';
 
-    // Get latest audit for sales angle
     const audit = auditId
       ? await this.auditRepo.findOne({ where: { id: auditId } })
       : await this.auditRepo.findOne({
@@ -188,40 +230,180 @@ Return a JSON object with this exact structure (no markdown, pure JSON):
     const salesAngle = audit?.salesAngle ?? '';
     const seoScore = audit?.seoScore ?? null;
 
+    // IMPORTANT : ces emails partent vers des PME francophones (plombiers,
+    // dentistes, restaurants…) — la séquence complète doit être en français.
     const prompt = `Generate a 4-part email outreach sequence for an SEO agency contacting ${companyName}.
 
 Company: ${companyName}
 Website: ${website}
 Niche: ${niche}
-Contact: ${contactName}
+${contactName ? `Contact: ${contactName}` : ''}
 Tone: ${tone ?? 'PROFESSIONAL'}
 ${salesAngle ? `SEO Sales Angle: ${salesAngle}` : ''}
 ${seoScore !== null ? `SEO Score: ${seoScore}/100` : ''}
 
-Return JSON only (no markdown):
-{"subject": "string","firstMessage": "string - personalized cold email (150-200 words)","followUp1": "string - follow-up after 3 days (80-100 words)","followUp2": "string - follow-up after 7 days (60-80 words)","finalFollowUp": "string - final follow-up after 14 days (50-70 words)"}`;
+CRITICAL: Write the ENTIRE sequence (subject and all 4 emails) in FRENCH — the recipients are French-speaking small business owners. Use "vous" (formal address). Keep the JSON keys in English exactly as specified.
+
+Return ONLY a JSON object (no markdown, no code fences):
+{"subject": "string (French)","firstMessage": "string - personalized cold email in French (150-200 words)","followUp1": "string - follow-up in French after 3 days (80-100 words)","followUp2": "string - follow-up in French after 7 days (60-80 words)","finalFollowUp": "string - final follow-up in French after 14 days (50-70 words)"}`;
 
     const raw = await this.callClaude(prompt);
+    this.logger.debug(`Claude raw response (message): ${raw.substring(0, 200)}`);
     const parsed = this.parseJsonSafe(raw);
 
-    const message = this.messageRepo.create({
-      leadId,
-      tone: (tone as ToneEntity) ?? ToneEntity.PROFESSIONAL,
-      subject: (parsed.subject as string) ?? 'SEO Opportunities for Your Business',
-      firstMessage: (parsed.firstMessage as string) ?? '',
-      followUp1: (parsed.followUp1 as string) ?? '',
-      followUp2: (parsed.followUp2 as string) ?? '',
-      finalFollowUp: (parsed.finalFollowUp as string) ?? '',
-    });
+    message.tone = (tone as ToneEntity) ?? ToneEntity.PROFESSIONAL;
+    message.status = MessageStatusEntity.DONE;
+    message.subject = (parsed.subject as string) ?? 'Opportunités SEO pour votre entreprise';
+    message.firstMessage = (parsed.firstMessage as string) ?? '';
+    message.followUp1 = (parsed.followUp1 as string) ?? '';
+    message.followUp2 = (parsed.followUp2 as string) ?? '';
+    message.finalFollowUp = (parsed.finalFollowUp as string) ?? '';
     await this.messageRepo.save(message);
 
     await this.pipelineService.updateStatus(
       leadId,
       PipelineStatusEntity.MESSAGE_READY,
       TriggeredByEntity.WORKFLOW,
-      'Message generated',
+      'Message généré',
     );
 
-    this.logger.log(`Message generated for lead ${leadId}, company: ${companyName}`);
+    this.logger.log(`Message generated for lead ${leadId} (${companyName})`);
+  }
+
+  async processFollowUp(item: WorkflowQueue): Promise<void> {
+    const { followUpId, type, leadId, messageId } = item.payload as {
+      followUpId: string;
+      type: FollowUpType;
+      leadId: string;
+      messageId: string | null;
+    };
+
+    const followUp = await this.followUpRepo.findOne({ where: { id: followUpId } });
+    if (!followUp) return;
+
+    // Idempotence : si la relance n'est plus SCHEDULED (déjà envoyée par un job
+    // en double, ou annulée par l'utilisateur pendant que le job attendait en
+    // file), ne surtout pas envoyer — le prospect recevrait un email en trop.
+    if (followUp.status !== FollowUpStatus.SCHEDULED) {
+      this.logger.warn(
+        `Follow-up ${followUpId} is ${followUp.status} (not SCHEDULED) — skipping send`,
+      );
+      return;
+    }
+
+    const lead = await this.leadRepo.findOne({ where: { id: leadId } });
+    if (!lead?.contactEmail || !messageId) {
+      followUp.status = FollowUpStatus.SKIPPED;
+      // Affiché tel quel dans l'onglet Historique du centre de relances → FR
+      followUp.skipReason = !lead?.contactEmail
+        ? 'Aucun email de contact sur le lead'
+        : 'Aucun message lié à cette relance';
+      await this.followUpRepo.save(followUp);
+      return;
+    }
+
+    const message = await this.messageRepo.findOne({ where: { id: messageId } });
+    if (!message) {
+      followUp.status = FollowUpStatus.SKIPPED;
+      followUp.skipReason = 'Message introuvable';
+      await this.followUpRepo.save(followUp);
+      return;
+    }
+
+    const bodyByType: Record<FollowUpType, string> = {
+      [FollowUpType.FOLLOWUP_1]: message.followUp1 ?? '',
+      [FollowUpType.FOLLOWUP_2]: message.followUp2 ?? '',
+      [FollowUpType.FINAL]: message.finalFollowUp ?? '',
+    };
+    const body = bodyByType[type] ?? '';
+    const subject = `Re: ${message.subject}`;
+
+    // Même stratégie d'envoi que l'email initial (outreach.service) :
+    // SMTP personnalisé de l'utilisateur > SendGrid global > simulation dev.
+    // Avant ce correctif, les relances ignoraient le SMTP perso : un utilisateur
+    // Starter+ sans SendGrid global voyait ses relances "envoyées" (SENT en base)
+    // alors qu'elles étaient simulées — jamais délivrées au prospect.
+    const user = await this.userRepo.findOne({ where: { id: lead.userId } });
+    const hasCustomSmtp = !!(user?.smtpHost && user?.smtpUser && user?.smtpPass);
+    const sg = this.config.get('sendgrid', { infer: true });
+    const hasSendGrid = !!(sg?.apiKey && sg.fromEmail);
+
+    let providerMessageId: string | undefined;
+    let provider: string;
+
+    if (hasCustomSmtp) {
+      const transport = nodemailer.createTransport({
+        host: user!.smtpHost!,
+        port: user!.smtpPort ?? 587,
+        secure: (user!.smtpPort ?? 587) === 465,
+        auth: { user: user!.smtpUser!, pass: user!.smtpPass! },
+        connectionTimeout: 20_000,
+        greetingTimeout: 15_000,
+        socketTimeout: 30_000,
+      });
+      try {
+        const info = await transport.sendMail({
+          from: user!.smtpFrom ?? user!.smtpUser!,
+          to: lead.contactEmail,
+          subject,
+          text: body,
+        });
+        providerMessageId = info.messageId;
+      } finally {
+        transport.close();
+      }
+      provider = 'smtp';
+      this.logger.log(`Follow-up sent via custom SMTP to ${lead.contactEmail}`);
+    } else if (hasSendGrid) {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 30_000);
+      try {
+        const response = await fetch('https://api.sendgrid.com/v3/mail/send', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${sg!.apiKey}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            personalizations: [{ to: [{ email: lead.contactEmail }] }],
+            from: { email: sg!.fromEmail },
+            subject,
+            content: [{ type: 'text/plain', value: body }],
+          }),
+          signal: controller.signal,
+        });
+        if (!response.ok) {
+          const errText = await response.text().catch(() => '');
+          throw new Error(`SendGrid error ${response.status}: ${errText}`);
+        }
+        providerMessageId = response.headers.get('x-message-id') ?? undefined;
+      } finally {
+        clearTimeout(timeout);
+      }
+      provider = 'sendgrid';
+    } else {
+      this.logger.warn(`No email provider configured — simulating follow-up send to ${lead.contactEmail}`);
+      providerMessageId = `sim-${Date.now()}`;
+      provider = 'simulated';
+    }
+
+    const outreachEmail = this.outreachEmailRepo.create({
+      leadId,
+      messageId,
+      type,
+      subject,
+      body,
+      sentAt: new Date(),
+      deliveryStatus: DeliveryStatus.SENT,
+      providerMessageId,
+      provider,
+    });
+    await this.outreachEmailRepo.save(outreachEmail);
+
+    followUp.status = FollowUpStatus.SENT;
+    followUp.executedAt = new Date();
+    await this.followUpRepo.save(followUp);
+
+    this.logger.log(`Follow-up ${type} sent for lead ${leadId} (${lead.companyName})`);
   }
 }

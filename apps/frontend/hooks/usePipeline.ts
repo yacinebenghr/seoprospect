@@ -1,8 +1,34 @@
 'use client';
 
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import axios from 'axios';
 import api from '@/lib/api';
 import { KanbanBoard, UpdateStatusDto } from '@seoprospect/shared';
+import { useToast } from '@/components/ui/use-toast';
+
+/** Extrait le message FR renvoyé par le backend, sinon un fallback actionnable. */
+function serverMessage(err: unknown, fallback: string): string {
+  if (axios.isAxiosError(err)) {
+    const msg = (err.response?.data as { message?: string | string[] } | undefined)?.message;
+    if (Array.isArray(msg)) return msg.join(' ');
+    if (typeof msg === 'string' && msg.length > 0) return msg;
+  }
+  return fallback;
+}
+
+const STATUS_LABELS: Record<string, string> = {
+  NEW: 'Nouveau',
+  AUDIT_READY: 'Audit prêt',
+  MESSAGE_READY: 'Message prêt',
+  SENT: 'Envoyé',
+  FOLLOWUP_1: 'Relance 1',
+  FOLLOWUP_2: 'Relance 2',
+  REPLIED: 'Répondu',
+  CALL_BOOKED: 'Appel réservé',
+  PROPOSAL_SENT: 'Proposition envoyée',
+  WON: 'Gagné',
+  LOST: 'Perdu',
+};
 
 export function useKanban() {
   return useQuery({
@@ -17,6 +43,7 @@ export function useKanban() {
 
 export function useUpdatePipelineStatus() {
   const queryClient = useQueryClient();
+  const { toast } = useToast();
   return useMutation({
     mutationFn: async (dto: UpdateStatusDto) => {
       const { data } = await api.patch('/pipeline/status', dto);
@@ -36,9 +63,12 @@ export function useUpdatePipelineStatus() {
                 .flatMap((c) => c.leads)
                 .find((l) => l.id === dto.leadId);
               if (movedLead) {
+                // En TÊTE de colonne : le serveur trie par updatedAt DESC et le
+                // lead vient d'être modifié — l'ajouter en queue le faisait
+                // « téléporter » vers le haut au refetch suivant.
                 return {
                   ...col,
-                  leads: [...col.leads, { ...movedLead, pipelineStatus: dto.status }],
+                  leads: [{ ...movedLead, pipelineStatus: dto.status }, ...col.leads],
                 };
               }
             }
@@ -52,13 +82,34 @@ export function useUpdatePipelineStatus() {
 
       return { previous };
     },
-    onError: (_err, _dto, context) => {
+    onSuccess: (_data, dto) => {
+      toast({
+        title: '✓ Statut mis à jour',
+        description: `Le lead est passé à « ${STATUS_LABELS[dto.status] ?? dto.status} ».`,
+      });
+    },
+    onError: (err, _dto, context) => {
       if (context?.previous) {
         queryClient.setQueryData(['kanban'], context.previous);
       }
+      toast({
+        title: 'Erreur',
+        description: serverMessage(err, 'Impossible de mettre à jour le statut du lead. Réessayez.'),
+        variant: 'destructive',
+      });
     },
-    onSettled: () => {
+    onSettled: (_data, _err, dto) => {
       queryClient.invalidateQueries({ queryKey: ['kanban'] });
+      // Also keep the individual lead detail and list in sync
+      queryClient.invalidateQueries({ queryKey: ['lead', dto.leadId] });
+      queryClient.invalidateQueries({ queryKey: ['leads'] });
+      // Passer un lead à Répondu / Appel / Proposition / Gagné / Perdu annule
+      // automatiquement ses relances planifiées côté backend : resynchroniser
+      // le centre de relances et le compteur du dashboard.
+      if (['REPLIED', 'CALL_BOOKED', 'PROPOSAL_SENT', 'WON', 'LOST'].includes(dto.status)) {
+        queryClient.invalidateQueries({ queryKey: ['followups'] });
+        queryClient.invalidateQueries({ queryKey: ['followups-due'] });
+      }
     },
   });
 }

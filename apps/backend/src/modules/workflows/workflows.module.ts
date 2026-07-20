@@ -5,6 +5,8 @@ import { Audit } from '@/database/entities/audit.entity';
 import { Message } from '@/database/entities/message.entity';
 import { Lead } from '@/database/entities/lead.entity';
 import { OutreachEmail } from '@/database/entities/outreach-email.entity';
+import { FollowUp } from '@/database/entities/follow-up.entity';
+import { User } from '@/database/entities/user.entity';
 import { PipelineModule } from '@/modules/pipeline/pipeline.module';
 import { LeadsModule } from '@/modules/leads/leads.module';
 import { WorkflowsService } from './workflows.service';
@@ -15,7 +17,7 @@ import { DirectProcessorService } from './direct-processor.service';
 
 @Module({
   imports: [
-    TypeOrmModule.forFeature([WorkflowQueue, Audit, Message, Lead, OutreachEmail]),
+    TypeOrmModule.forFeature([WorkflowQueue, Audit, Message, Lead, OutreachEmail, FollowUp, User]),
     PipelineModule,
     LeadsModule,
   ],

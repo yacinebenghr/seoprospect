@@ -1,7 +1,9 @@
 import { Module } from '@nestjs/common';
+import { APP_GUARD } from '@nestjs/core';
 import { ConfigModule, ConfigService } from '@nestjs/config';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { ScheduleModule } from '@nestjs/schedule';
+import { ThrottlerModule, ThrottlerGuard } from '@nestjs/throttler';
 import configuration, { AppConfig } from './config/configuration';
 
 import { User } from './database/entities/user.entity';
@@ -14,6 +16,10 @@ import { FollowUp } from './database/entities/follow-up.entity';
 import { PipelineEvent } from './database/entities/pipeline-event.entity';
 import { EmailLog } from './database/entities/email-log.entity';
 import { InboundEmail } from './database/entities/inbound-email.entity';
+import { MessageTemplate } from './database/entities/message-template.entity';
+import { LeadActivityLog } from './database/entities/lead-activity-log.entity';
+import { LeadTag } from './database/entities/lead-tag.entity';
+import { StripeEventRecord } from './database/entities/stripe-event.entity';
 
 import { AuthModule } from './modules/auth/auth.module';
 import { LeadsModule } from './modules/leads/leads.module';
@@ -24,6 +30,8 @@ import { FollowupsModule } from './modules/followups/followups.module';
 import { PipelineModule } from './modules/pipeline/pipeline.module';
 import { WorkflowsModule } from './modules/workflows/workflows.module';
 import { AnalyticsModule } from './modules/analytics/analytics.module';
+import { AdminModule } from './modules/admin/admin.module';
+import { BillingModule } from './modules/billing/billing.module';
 
 @Module({
   imports: [
@@ -47,6 +55,10 @@ import { AnalyticsModule } from './modules/analytics/analytics.module';
           PipelineEvent,
           EmailLog,
           InboundEmail,
+          MessageTemplate,
+          LeadActivityLog,
+          LeadTag,
+          StripeEventRecord,
         ],
         synchronize: false,
         autoLoadEntities: true,
@@ -54,6 +66,13 @@ import { AnalyticsModule } from './modules/analytics/analytics.module';
       }),
     }),
     ScheduleModule.forRoot(),
+    ThrottlerModule.forRoot([
+      {
+        // Default limit for all routes; auth endpoints override this below
+        ttl: 60_000,
+        limit: 100,
+      },
+    ]),
     AuthModule,
     LeadsModule,
     AuditsModule,
@@ -63,6 +82,14 @@ import { AnalyticsModule } from './modules/analytics/analytics.module';
     PipelineModule,
     WorkflowsModule,
     AnalyticsModule,
+    AdminModule,
+    BillingModule,
+  ],
+  providers: [
+    {
+      provide: APP_GUARD,
+      useClass: ThrottlerGuard,
+    },
   ],
 })
 export class AppModule {}

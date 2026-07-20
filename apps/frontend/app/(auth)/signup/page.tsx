@@ -1,9 +1,10 @@
 'use client';
 
+import { Suspense } from 'react';
 import { useForm } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
 import { z } from 'zod';
-import { useRouter } from 'next/navigation';
+import { useRouter, useSearchParams } from 'next/navigation';
 import Link from 'next/link';
 import api from '@/lib/api';
 import { useAuthStore } from '@/store';
@@ -11,19 +12,21 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
+import { PasswordInput } from '@/components/shared/PasswordInput';
 import { useToast } from '@/components/ui/use-toast';
 import axios from 'axios';
 
 const signupSchema = z.object({
-  fullName: z.string().min(2, 'Full name is required'),
-  email: z.string().email('Invalid email'),
-  password: z.string().min(8, 'Password must be at least 8 characters'),
+  fullName: z.string().min(2, 'Le nom complet est requis'),
+  email: z.string().email('Adresse email invalide'),
+  password: z.string().min(8, 'Le mot de passe doit contenir au moins 8 caractères'),
 });
 
-type SignupForm = z.infer<typeof signupSchema>;
+type SignupFormValues = z.infer<typeof signupSchema>;
 
-export default function SignupPage() {
+function SignupForm() {
   const router = useRouter();
+  const searchParams = useSearchParams();
   const { setToken, setUser } = useAuthStore();
   const { toast } = useToast();
 
@@ -31,61 +34,75 @@ export default function SignupPage() {
     register,
     handleSubmit,
     formState: { errors, isSubmitting },
-  } = useForm<SignupForm>({ resolver: zodResolver(signupSchema) });
+  } = useForm<SignupFormValues>({
+    resolver: zodResolver(signupSchema),
+    // Email pré-rempli depuis le CTA de la landing (/signup?email=…)
+    defaultValues: { email: searchParams.get('email') ?? '' },
+  });
 
-  const onSubmit = async (data: SignupForm) => {
+  const onSubmit = async (data: SignupFormValues) => {
     try {
-      const response = await api.post<{ accessToken: string; user: { id: string; email: string; fullName: string; planType: string } }>(
+      const response = await api.post<{ accessToken: string; user: { id: string; email: string; fullName: string; planType: string; isAdmin?: boolean } }>(
         '/auth/signup',
         data,
       );
       setToken(response.data.accessToken);
       setUser(response.data.user);
-      router.push('/');
+      router.push('/dashboard');
     } catch (err) {
       const message = axios.isAxiosError(err)
-        ? (err.response?.data as { message?: string })?.message ?? 'Signup failed'
-        : 'Signup failed';
-      toast({ title: 'Error', description: message, variant: 'destructive' });
+        ? (err.response?.data as { message?: string })?.message ?? 'Inscription impossible. Réessayez.'
+        : 'Inscription impossible. Réessayez.';
+      toast({ title: "Erreur d'inscription", description: message, variant: 'destructive' });
     }
   };
 
   return (
-    <div className="min-h-screen flex items-center justify-center bg-gray-50">
+    <div className="min-h-screen flex items-center justify-center bg-gray-50 px-4">
       <Card className="w-full max-w-md">
         <CardHeader>
-          <CardTitle className="text-2xl font-bold">Create account</CardTitle>
-          <CardDescription>Start automating your SEO prospecting</CardDescription>
+          <CardTitle className="text-2xl font-bold">Créer un compte</CardTitle>
+          <CardDescription>Automatisez votre prospection SEO dès aujourd'hui</CardDescription>
         </CardHeader>
         <CardContent>
           <form onSubmit={handleSubmit(onSubmit)} className="space-y-4">
             <div className="space-y-2">
-              <Label htmlFor="fullName">Full name</Label>
-              <Input id="fullName" placeholder="Jane Smith" {...register('fullName')} />
+              <Label htmlFor="fullName">Nom complet</Label>
+              <Input id="fullName" autoComplete="name" placeholder="Jeanne Dupont" {...register('fullName')} />
               {errors.fullName && <p className="text-sm text-destructive">{errors.fullName.message}</p>}
             </div>
             <div className="space-y-2">
               <Label htmlFor="email">Email</Label>
-              <Input id="email" type="email" placeholder="you@company.com" {...register('email')} />
+              <Input id="email" type="email" autoComplete="email" placeholder="vous@entreprise.com" {...register('email')} />
               {errors.email && <p className="text-sm text-destructive">{errors.email.message}</p>}
             </div>
             <div className="space-y-2">
-              <Label htmlFor="password">Password</Label>
-              <Input id="password" type="password" placeholder="••••••••" {...register('password')} />
+              <Label htmlFor="password">Mot de passe</Label>
+              <PasswordInput id="password" autoComplete="new-password" placeholder="••••••••" {...register('password')} />
               {errors.password && <p className="text-sm text-destructive">{errors.password.message}</p>}
+              <p className="text-xs text-muted-foreground">8 caractères minimum</p>
             </div>
             <Button type="submit" className="w-full" disabled={isSubmitting}>
-              {isSubmitting ? 'Creating account...' : 'Create account'}
+              {isSubmitting ? 'Création du compte…' : 'Créer mon compte'}
             </Button>
           </form>
           <p className="mt-4 text-center text-sm text-muted-foreground">
-            Already have an account?{' '}
+            Déjà un compte ?{' '}
             <Link href="/login" className="text-primary hover:underline">
-              Sign in
+              Se connecter
             </Link>
           </p>
         </CardContent>
       </Card>
     </div>
+  );
+}
+
+// useSearchParams exige une frontière Suspense au build (prerender statique)
+export default function SignupPage() {
+  return (
+    <Suspense fallback={null}>
+      <SignupForm />
+    </Suspense>
   );
 }

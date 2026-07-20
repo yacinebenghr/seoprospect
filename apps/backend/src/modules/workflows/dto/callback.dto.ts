@@ -49,6 +49,10 @@ export class MessageCallbackDto {
   @IsString()
   workflowRunId!: string;
 
+  @IsUUID()
+  @IsOptional()
+  messageId?: string;
+
   @IsEnum(['DONE', 'FAILED'])
   status!: 'DONE' | 'FAILED';
 

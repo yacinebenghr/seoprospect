@@ -5,7 +5,7 @@ import { WebhookSecretGuard } from '@/common/guards/webhook-secret.guard';
 import { Audit } from '@/database/entities/audit.entity';
 import { Message } from '@/database/entities/message.entity';
 import { OutreachEmail } from '@/database/entities/outreach-email.entity';
-import { AuditStatusEntity, DeliveryStatus, PipelineStatusEntity, ToneEntity } from '@/database/entities/enums';
+import { AuditStatusEntity, DeliveryStatus, MessageStatusEntity, PipelineStatusEntity, ToneEntity } from '@/database/entities/enums';
 import { PipelineService } from '@/modules/pipeline/pipeline.service';
 import { TriggeredByEntity } from '@/database/entities/enums';
 import { AuditCallbackDto, EmailSentCallbackDto, MessageCallbackDto } from './dto/callback.dto';
@@ -46,6 +46,9 @@ export class CallbackController {
 
     audit.workflowRunId = dto.workflowRunId;
     audit.status = dto.status === 'DONE' ? AuditStatusEntity.DONE : AuditStatusEntity.FAILED;
+    if (dto.status !== 'DONE') {
+      audit.lastError = dto.error ?? null;
+    }
 
     if (dto.status === 'DONE') {
       audit.seoScore = dto.seoScore ?? null;
@@ -60,7 +63,7 @@ export class CallbackController {
         dto.leadId,
         PipelineStatusEntity.AUDIT_READY,
         TriggeredByEntity.WORKFLOW,
-        'Audit completed',
+        'Audit terminé',
       );
     }
 
@@ -70,28 +73,46 @@ export class CallbackController {
 
   @Post('message')
   async messageCallback(@Body() dto: MessageCallbackDto): Promise<{ ok: boolean }> {
-    if (dto.status !== 'DONE') {
-      this.logger.warn(`Message generation failed for lead ${dto.leadId}`);
+    let message = dto.messageId
+      ? await this.messageRepo.findOne({ where: { id: dto.messageId } })
+      : null;
+
+    if (!message) {
+      message = await this.messageRepo.findOne({
+        where: { leadId: dto.leadId, status: MessageStatusEntity.PENDING },
+        order: { generatedAt: 'DESC' },
+      });
+    }
+
+    if (!message) {
+      this.logger.warn(`No pending message found for lead ${dto.leadId}`);
       return { ok: false };
     }
 
-    const message = this.messageRepo.create({
-      leadId: dto.leadId,
-      workflowRunId: dto.workflowRunId,
-      tone: (dto.tone as ToneEntity) ?? ToneEntity.PROFESSIONAL,
-      subject: dto.subject ?? '',
-      firstMessage: dto.firstMessage ?? '',
-      followUp1: dto.followUp1 ?? '',
-      followUp2: dto.followUp2 ?? '',
-      finalFollowUp: dto.finalFollowUp ?? '',
-    });
+    message.workflowRunId = dto.workflowRunId;
+
+    if (dto.status !== 'DONE') {
+      message.status = MessageStatusEntity.FAILED;
+      message.lastError = dto.error ?? null;
+      await this.messageRepo.save(message);
+      this.logger.warn(`Message generation failed for lead ${dto.leadId}`);
+      return { ok: true };
+    }
+
+    message.status = MessageStatusEntity.DONE;
+    message.tone = (dto.tone as ToneEntity) ?? ToneEntity.PROFESSIONAL;
+    message.subject = dto.subject ?? '';
+    message.firstMessage = dto.firstMessage ?? '';
+    message.followUp1 = dto.followUp1 ?? '';
+    message.followUp2 = dto.followUp2 ?? '';
+    message.finalFollowUp = dto.finalFollowUp ?? '';
     await this.messageRepo.save(message);
 
     await this.pipelineService.updateStatus(
       dto.leadId,
       PipelineStatusEntity.MESSAGE_READY,
       TriggeredByEntity.WORKFLOW,
-      'Message generated',
+      'Message généré',
     );
 
     return { ok: true };

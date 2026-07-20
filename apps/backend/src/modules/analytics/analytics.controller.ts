@@ -17,4 +17,24 @@ export class AnalyticsController {
   getFunnel(@CurrentUser() user: JwtUser) {
     return this.analyticsService.getPipelineFunnel(user.userId);
   }
+
+  @Get('usage')
+  getDailyUsage(@CurrentUser() user: JwtUser) {
+    return this.analyticsService.getDailyUsage(user.userId);
+  }
+
+  @Get('trends')
+  getTrends(@CurrentUser() user: JwtUser) {
+    return this.analyticsService.getWeeklyTrends(user.userId);
+  }
+
+  @Get('niches')
+  getNiches(@CurrentUser() user: JwtUser) {
+    return this.analyticsService.getNicheBreakdown(user.userId);
+  }
+
+  @Get('conversion')
+  getConversion(@CurrentUser() user: JwtUser) {
+    return this.analyticsService.getConversionRates(user.userId);
+  }
 }

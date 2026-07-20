@@ -58,7 +58,7 @@ export class InboundService {
         await this.followUpRepo
           .createQueryBuilder()
           .update(FollowUp)
-          .set({ status: FollowUpStatus.CANCELLED, skipReason: 'Lead replied' })
+          .set({ status: FollowUpStatus.CANCELLED, skipReason: 'Le lead a répondu' })
           .where('leadId = :leadId AND status = :status', {
             leadId: lead.id,
             status: FollowUpStatus.SCHEDULED,

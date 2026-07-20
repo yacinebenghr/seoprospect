@@ -31,6 +31,9 @@ export interface Audit {
   summary: string | null;
   rawPagespeedData: Record<string, unknown> | null;
   status: AuditStatus;
+  lastError: string | null;
+  /** Token du rapport public partagé ; null = aucun lien de partage actif. */
+  shareToken: string | null;
   generatedAt: string | null;
   createdAt: string;
 }

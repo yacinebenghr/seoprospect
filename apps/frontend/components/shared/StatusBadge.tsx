@@ -15,6 +15,28 @@ const statusColors: Record<PipelineStatus, string> = {
   [PipelineStatus.LOST]: 'bg-red-100 text-red-700',
 };
 
+// The rest of the product (Pipeline, Leads, Settings, toasts...) is in French —
+// these badges were the one place still showing raw enum constants such as
+// "FOLLOWUP 1" or "CALL BOOKED", which reads as an unfinished translation right
+// in the middle of the kanban board, the lead table and the lead detail header.
+export const STATUS_LABELS: Record<PipelineStatus, string> = {
+  [PipelineStatus.NEW]: 'Nouveau',
+  [PipelineStatus.AUDIT_READY]: 'Audit prêt',
+  [PipelineStatus.MESSAGE_READY]: 'Message prêt',
+  [PipelineStatus.SENT]: 'Envoyé',
+  [PipelineStatus.FOLLOWUP_1]: 'Relance 1',
+  [PipelineStatus.FOLLOWUP_2]: 'Relance 2',
+  [PipelineStatus.REPLIED]: 'A répondu',
+  [PipelineStatus.CALL_BOOKED]: 'Appel programmé',
+  [PipelineStatus.PROPOSAL_SENT]: 'Proposition envoyée',
+  [PipelineStatus.WON]: 'Gagné',
+  [PipelineStatus.LOST]: 'Perdu',
+};
+
+export function statusLabel(status: string): string {
+  return STATUS_LABELS[status as PipelineStatus] ?? status.replace(/_/g, ' ');
+}
+
 interface StatusBadgeProps {
   status: string;
   className?: string;
@@ -24,7 +46,7 @@ export function StatusBadge({ status, className }: StatusBadgeProps) {
   const color = statusColors[status as PipelineStatus] ?? 'bg-gray-100 text-gray-700';
   return (
     <span className={cn('inline-flex items-center px-2 py-0.5 rounded-full text-xs font-medium', color, className)}>
-      {status.replace('_', ' ')}
+      {statusLabel(status)}
     </span>
   );
 }

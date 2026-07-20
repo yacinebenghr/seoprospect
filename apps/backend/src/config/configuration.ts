@@ -1,5 +1,6 @@
 export interface AppConfig {
   port: number;
+  frontendUrl: string;
   database: {
     url: string;
   };
@@ -19,11 +20,26 @@ export interface AppConfig {
   pagespeed: {
     apiKey: string;
   };
+  googlePlaces: {
+    apiKey: string;
+  };
   sendgrid: {
     apiKey: string;
     fromEmail: string;
     webhookPublicKey: string;
     inboundDomain: string;
+  };
+  mailgun: {
+    webhookSigningKey: string;
+  };
+  stripe: {
+    secretKey: string;
+    webhookSecret: string;
+    prices: {
+      STARTER: string;
+      PRO: string;
+      AGENCY: string;
+    };
   };
   supabase: {
     serviceRoleKey: string;
@@ -31,10 +47,12 @@ export interface AppConfig {
   cors: {
     origin: string;
   };
+  adminEmails: string[];
 }
 
 export default (): AppConfig => ({
   port: parseInt(process.env['PORT'] ?? '4000', 10),
+  frontendUrl: process.env['FRONTEND_URL'] ?? process.env['CORS_ORIGIN'] ?? 'http://localhost:3000',
   database: {
     url: process.env['DATABASE_URL'] ?? 'postgresql://seoprospect:secret@localhost:5432/seoprospect',
   },
@@ -54,11 +72,26 @@ export default (): AppConfig => ({
   pagespeed: {
     apiKey: process.env['PAGESPEED_API_KEY'] ?? '',
   },
+  googlePlaces: {
+    apiKey: process.env['GOOGLE_PLACES_API_KEY'] ?? '',
+  },
   sendgrid: {
     apiKey: process.env['SENDGRID_API_KEY'] ?? '',
     fromEmail: process.env['SENDGRID_FROM_EMAIL'] ?? '',
     webhookPublicKey: process.env['SENDGRID_WEBHOOK_PUBLIC_KEY'] ?? '',
     inboundDomain: process.env['SENDGRID_INBOUND_DOMAIN'] ?? '',
+  },
+  mailgun: {
+    webhookSigningKey: process.env['MAILGUN_WEBHOOK_SIGNING_KEY'] ?? '',
+  },
+  stripe: {
+    secretKey: process.env['STRIPE_SECRET_KEY'] ?? '',
+    webhookSecret: process.env['STRIPE_WEBHOOK_SECRET'] ?? '',
+    prices: {
+      STARTER: process.env['STRIPE_PRICE_STARTER'] ?? '',
+      PRO: process.env['STRIPE_PRICE_PRO'] ?? '',
+      AGENCY: process.env['STRIPE_PRICE_AGENCY'] ?? '',
+    },
   },
   supabase: {
     serviceRoleKey: process.env['SUPABASE_SERVICE_ROLE_KEY'] ?? '',
@@ -66,4 +99,5 @@ export default (): AppConfig => ({
   cors: {
     origin: process.env['CORS_ORIGIN'] ?? 'http://localhost:3000',
   },
+  adminEmails: (process.env['ADMIN_EMAILS'] ?? '').split(',').map((e) => e.trim().toLowerCase()).filter(Boolean),
 });

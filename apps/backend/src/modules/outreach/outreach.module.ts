@@ -5,6 +5,7 @@ import { FollowUp } from '@/database/entities/follow-up.entity';
 import { InboundEmail } from '@/database/entities/inbound-email.entity';
 import { Lead } from '@/database/entities/lead.entity';
 import { Message } from '@/database/entities/message.entity';
+import { User } from '@/database/entities/user.entity';
 import { LeadsModule } from '@/modules/leads/leads.module';
 import { PipelineModule } from '@/modules/pipeline/pipeline.module';
 import { OutreachController } from './outreach.controller';
@@ -14,7 +15,7 @@ import { InboundService } from './inbound.service';
 
 @Module({
   imports: [
-    TypeOrmModule.forFeature([OutreachEmail, FollowUp, InboundEmail, Lead, Message]),
+    TypeOrmModule.forFeature([OutreachEmail, FollowUp, InboundEmail, Lead, Message, User]),
     LeadsModule,
     PipelineModule,
   ],

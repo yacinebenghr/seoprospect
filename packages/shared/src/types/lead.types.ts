@@ -19,6 +19,12 @@ export enum PipelineStatus {
   LOST = 'LOST',
 }
 
+export interface LeadTag {
+  id: string;
+  name: string;
+  color: string;
+}
+
 export interface Lead {
   id: string;
   userId: string;
@@ -35,6 +41,7 @@ export interface Lead {
   source: LeadSource;
   leadScore: number;
   pipelineStatus: PipelineStatus;
+  tags?: LeadTag[];
   createdAt: string;
   updatedAt: string;
 }
@@ -76,8 +83,12 @@ export interface LeadFilter {
   niche?: string;
   country?: string;
   source?: LeadSource;
+  tag?: string;
+  staleDays?: number;
   page?: number;
   limit?: number;
+  sortBy?: 'createdAt' | 'leadScore' | 'companyName' | 'updatedAt';
+  sortOrder?: 'ASC' | 'DESC';
 }
 
 export interface PagedResponse<T> {

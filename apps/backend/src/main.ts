@@ -7,7 +7,8 @@ import { LoggingInterceptor } from './common/interceptors/logging.interceptor';
 import { AppConfig } from './config/configuration';
 
 async function bootstrap() {
-  const app = await NestFactory.create(AppModule);
+  // rawBody: exposes req.rawBody, required to verify Stripe webhook signatures
+  const app = await NestFactory.create(AppModule, { rawBody: true });
 
   const config = app.get(ConfigService<AppConfig>);
   const corsOrigin = config.get('cors', { infer: true })?.origin ?? 'http://localhost:3000';
@@ -23,7 +24,7 @@ async function bootstrap() {
     new ValidationPipe({
       whitelist: true,
       transform: true,
-      forbidNonWhitelisted: false,
+      forbidNonWhitelisted: true,
     }),
   );
 
@@ -35,4 +36,4 @@ async function bootstrap() {
   console.log(`Backend running on port ${port}`);
 }
 
-bootstrap();
+void bootstrap();

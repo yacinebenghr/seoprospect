@@ -4,6 +4,9 @@ export interface DashboardMetrics {
   totalLeads: number;
   auditsGenerated: number;
   messagesSent: number;
+  emailsOpened: number;
+  emailsBounced: number;
+  emailOpenRate: number;
   followUpsDueToday: number;
   replies: number;
   callsBooked: number;

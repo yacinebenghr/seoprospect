@@ -7,6 +7,7 @@ import {
   ManyToOne,
   OneToMany,
   JoinColumn,
+  Index,
 } from 'typeorm';
 import { LeadSourceEntity, PipelineStatusEntity } from './enums';
 import { User } from './user.entity';
@@ -16,8 +17,12 @@ import { OutreachEmail } from './outreach-email.entity';
 import { FollowUp } from './follow-up.entity';
 import { PipelineEvent } from './pipeline-event.entity';
 import { WorkflowQueue } from './workflow-queue.entity';
+import { LeadTag } from './lead-tag.entity';
 
 @Entity('leads')
+@Index('idx_leads_user_id', ['userId'])
+@Index('idx_leads_user_status', ['userId', 'pipelineStatus'])
+@Index('idx_leads_contact_email', ['contactEmail'])
 export class Lead {
   @PrimaryGeneratedColumn('uuid')
   id!: string;
@@ -90,6 +95,9 @@ export class Lead {
 
   @OneToMany(() => WorkflowQueue, (wq) => wq.lead)
   workflowQueues!: WorkflowQueue[];
+
+  @OneToMany(() => LeadTag, (tag) => tag.lead)
+  tags!: LeadTag[];
 
   @CreateDateColumn({ name: 'created_at' })
   createdAt!: Date;

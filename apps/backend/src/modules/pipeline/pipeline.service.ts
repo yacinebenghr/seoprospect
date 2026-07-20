@@ -1,9 +1,14 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
+import { Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { Lead } from '@/database/entities/lead.entity';
 import { PipelineEvent } from '@/database/entities/pipeline-event.entity';
-import { PipelineStatusEntity, TriggeredByEntity } from '@/database/entities/enums';
+import { FollowUp } from '@/database/entities/follow-up.entity';
+import {
+  FollowUpStatus,
+  PipelineStatusEntity,
+  TriggeredByEntity,
+} from '@/database/entities/enums';
 import { KanbanBoard } from '@seoprospect/shared';
 
 const STATUS_ORDER: PipelineStatusEntity[] = [
@@ -20,11 +25,27 @@ const STATUS_ORDER: PipelineStatusEntity[] = [
   PipelineStatusEntity.LOST,
 ];
 
+// Statuts au-delà desquels relancer n'a plus de sens : le lead a répondu ou le
+// dossier est clos. Les relances encore planifiées sont annulées automatiquement
+// (avant : elles restaient affichées comme "planifiées" dans le centre de
+// relances jusqu'à leur date d'envoi, puis étaient skippées in extremis — l'UI
+// promettait déjà cette annulation, elle est maintenant réelle et immédiate).
+const NO_MORE_FOLLOWUPS_STATUSES: PipelineStatusEntity[] = [
+  PipelineStatusEntity.REPLIED,
+  PipelineStatusEntity.CALL_BOOKED,
+  PipelineStatusEntity.PROPOSAL_SENT,
+  PipelineStatusEntity.WON,
+  PipelineStatusEntity.LOST,
+];
+
 @Injectable()
 export class PipelineService {
+  private readonly logger = new Logger(PipelineService.name);
+
   constructor(
     @InjectRepository(Lead) private readonly leadRepo: Repository<Lead>,
     @InjectRepository(PipelineEvent) private readonly eventRepo: Repository<PipelineEvent>,
+    @InjectRepository(FollowUp) private readonly followUpRepo: Repository<FollowUp>,
   ) {}
 
   async updateStatus(
@@ -35,16 +56,39 @@ export class PipelineService {
   ): Promise<Lead> {
     const lead = await this.leadRepo.findOne({ where: { id: leadId } });
     if (!lead) {
-      throw new NotFoundException('Lead not found');
+      throw new NotFoundException('Lead introuvable.');
     }
+    return this.applyStatusChange(lead, newStatus, triggeredBy, notes);
+  }
 
+  /** Cœur du changement de statut — le lead est déjà chargé (et son ownership vérifié par l'appelant). */
+  private async applyStatusChange(
+    lead: Lead,
+    newStatus: PipelineStatusEntity,
+    triggeredBy: TriggeredByEntity,
+    notes?: string,
+  ): Promise<Lead> {
+    const leadId = lead.id;
     const fromStatus = lead.pipelineStatus;
 
-    const fromIdx = STATUS_ORDER.indexOf(fromStatus);
-    const toIdx = STATUS_ORDER.indexOf(newStatus);
-
-    if (toIdx < fromIdx && newStatus !== PipelineStatusEntity.LOST) {
+    // No-op: dropping a card back into its own column (or any other same-status
+    // update) must not create a spurious pipeline event.
+    if (fromStatus === newStatus) {
       return lead;
+    }
+
+    // Automated transitions (SYSTEM/WORKFLOW) must never regress a lead's progress —
+    // e.g. a stale queued follow-up shouldn't downgrade a lead that has already replied.
+    // A human dragging a card on the Kanban board, however, is making a deliberate
+    // correction and must be free to move it in either direction — silently ignoring
+    // that action (as this used to do) just makes the card "snap back" with no
+    // explanation, which looks like a broken board.
+    if (triggeredBy !== TriggeredByEntity.USER) {
+      const fromIdx = STATUS_ORDER.indexOf(fromStatus);
+      const toIdx = STATUS_ORDER.indexOf(newStatus);
+      if (toIdx < fromIdx && newStatus !== PipelineStatusEntity.LOST) {
+        return lead;
+      }
     }
 
     lead.pipelineStatus = newStatus;
@@ -59,6 +103,32 @@ export class PipelineService {
     });
     await this.eventRepo.save(event);
 
+    // Le lead a répondu / est clos : annuler ses relances encore planifiées.
+    // Best-effort — un échec ici ne doit pas faire échouer le changement de statut.
+    if (NO_MORE_FOLLOWUPS_STATUSES.includes(newStatus)) {
+      try {
+        const result = await this.followUpRepo
+          .createQueryBuilder()
+          .update(FollowUp)
+          .set({
+            status: FollowUpStatus.CANCELLED,
+            skipReason: 'Annulée automatiquement — le lead a répondu ou le dossier est clos',
+          })
+          .where('leadId = :leadId AND status = :status', {
+            leadId,
+            status: FollowUpStatus.SCHEDULED,
+          })
+          .execute();
+        if (result.affected && result.affected > 0) {
+          this.logger.log(
+            `Cancelled ${result.affected} scheduled follow-up(s) for lead ${leadId} (moved to ${newStatus})`,
+          );
+        }
+      } catch (err) {
+        this.logger.error(`Failed to auto-cancel follow-ups for lead ${leadId}`, err);
+      }
+    }
+
     return lead;
   }
 
@@ -70,9 +140,10 @@ export class PipelineService {
   ): Promise<Lead> {
     const lead = await this.leadRepo.findOne({ where: { id: leadId, userId } });
     if (!lead) {
-      throw new NotFoundException('Lead not found');
+      throw new NotFoundException('Lead introuvable.');
     }
-    return this.updateStatus(leadId, newStatus, TriggeredByEntity.USER, notes);
+    // Le lead est déjà chargé avec le filtre ownership — pas de second findOne.
+    return this.applyStatusChange(lead, newStatus, TriggeredByEntity.USER, notes);
   }
 
   async getKanban(userId: string): Promise<KanbanBoard> {
@@ -112,7 +183,7 @@ export class PipelineService {
   async getTimeline(userId: string, leadId: string): Promise<PipelineEvent[]> {
     const lead = await this.leadRepo.findOne({ where: { id: leadId, userId } });
     if (!lead) {
-      throw new NotFoundException('Lead not found');
+      throw new NotFoundException('Lead introuvable.');
     }
 
     return this.eventRepo.find({

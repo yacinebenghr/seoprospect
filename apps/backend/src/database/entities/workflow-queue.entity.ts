@@ -6,11 +6,13 @@ import {
   UpdateDateColumn,
   ManyToOne,
   JoinColumn,
+  Index,
 } from 'typeorm';
 import { QueueStatus, WorkflowType } from './enums';
 import { Lead } from './lead.entity';
 
 @Entity('workflow_queue')
+@Index('idx_wq_status_next_attempt', ['status', 'nextAttemptAt'])
 export class WorkflowQueue {
   @PrimaryGeneratedColumn('uuid')
   id!: string;

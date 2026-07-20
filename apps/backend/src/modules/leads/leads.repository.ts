@@ -11,8 +11,12 @@ export interface LeadFilterOptions {
   niche?: string;
   country?: string;
   source?: LeadSourceEntity;
+  tag?: string;
+  staleDays?: number;
   page?: number;
   limit?: number;
+  sortBy?: 'createdAt' | 'leadScore' | 'companyName' | 'updatedAt';
+  sortOrder?: 'ASC' | 'DESC';
 }
 
 @Injectable()
@@ -23,6 +27,15 @@ export class LeadsRepository {
     return this.repo.findOne({ where: { id, userId } });
   }
 
+  async findByIdsAndUserId(ids: string[], userId: string): Promise<Lead[]> {
+    return this.repo
+      .createQueryBuilder('lead')
+      .where('lead.userId = :userId', { userId })
+      .andWhere('lead.id IN (:...ids)', { ids })
+      .select(['lead.id'])
+      .getMany();
+  }
+
   async findAllWithFilters(userId: string, options: LeadFilterOptions): Promise<PagedResponse<Lead>> {
     const page = options.page ?? 1;
     const limit = options.limit ?? 20;
@@ -30,6 +43,12 @@ export class LeadsRepository {
 
     const qb: SelectQueryBuilder<Lead> = this.repo
       .createQueryBuilder('lead')
+      .leftJoinAndSelect(
+        'lead.tags',
+        'tag',
+        'tag.userId = :userId',
+        { userId },
+      )
       .where('lead.userId = :userId', { userId });
 
     if (options.search) {
@@ -55,7 +74,32 @@ export class LeadsRepository {
       qb.andWhere('lead.source = :source', { source: options.source });
     }
 
-    qb.orderBy('lead.createdAt', 'DESC').skip(skip).take(limit);
+    if (options.tag) {
+      qb.andWhere(
+        `EXISTS (
+          SELECT 1 FROM lead_tags lt
+          WHERE lt.lead_id = lead.id
+          AND lt.user_id = :userId
+          AND LOWER(lt.name) = LOWER(:tag)
+        )`,
+        { tag: options.tag },
+      );
+    }
+
+    if (options.staleDays) {
+      // Leads "bloqués" : aucune activité depuis N jours, encore dans le pipeline actif
+      qb.andWhere(`lead.updatedAt < NOW() - (:staleDays || ' days')::interval`, {
+        staleDays: options.staleDays,
+      });
+      qb.andWhere('lead.pipelineStatus NOT IN (:...closedStatuses)', {
+        closedStatuses: [PipelineStatusEntity.WON, PipelineStatusEntity.LOST],
+      });
+    }
+
+    // Dynamic sort — default to newest first
+    const sortColumn = `lead.${options.sortBy ?? 'createdAt'}`;
+    const sortDir = options.sortOrder ?? 'DESC';
+    qb.orderBy(sortColumn, sortDir).skip(skip).take(limit);
 
     const [data, total] = await qb.getManyAndCount();
 
@@ -73,13 +117,6 @@ export class LeadsRepository {
     return (result.affected ?? 0) > 0;
   }
 
-  async findAllByUserIdForKanban(userId: string): Promise<Lead[]> {
-    return this.repo.find({
-      where: { userId },
-      order: { createdAt: 'DESC' },
-    });
-  }
-
   create(data: Partial<Lead>): Lead {
     return this.repo.create(data);
   }
@@ -91,4 +128,50 @@ export class LeadsRepository {
   saveMany(leads: Lead[]): Promise<Lead[]> {
     return this.repo.save(leads);
   }
+
+  async findWebsitesByUserId(userId: string): Promise<string[]> {
+    const leads = await this.repo
+      .createQueryBuilder('l')
+      .select('l.website')
+      .where('l.userId = :userId', { userId })
+      .getMany();
+    return leads.map((l) => l.website);
+  }
+
+  async findAllForUser(userId: string): Promise<Lead[]> {
+    return this.repo.find({ where: { userId }, order: { createdAt: 'DESC' } });
+  }
+
+  /**
+   * Normalized domain match (strips protocol, www, trailing slash) so
+   * "https://Example.com/" and "example.com" are recognized as the same lead.
+   * Uses a DB-level expression to avoid loading all leads into memory.
+   */
+  async findByNormalizedDomain(userId: string, domain: string): Promise<Lead | null> {
+    // Normalize at DB level: strip protocol, www prefix, and trailing slashes
+    // so we never load all user leads into memory for a JS-side filter.
+    return this.repo
+      .createQueryBuilder('lead')
+      .where('lead.userId = :userId', { userId })
+      .andWhere(
+        `LOWER(
+          REGEXP_REPLACE(
+            REGEXP_REPLACE(
+              REGEXP_REPLACE(LOWER(lead.website), '^https?://', ''),
+            '^www\\.', ''),
+          '/+$', '')
+        ) = :domain`,
+        { domain: domain.toLowerCase() },
+      )
+      .getOne();
+  }
+}
+
+export function normalizeDomain(url: string): string {
+  return url
+    .trim()
+    .toLowerCase()
+    .replace(/^https?:\/\//, '')
+    .replace(/^www\./, '')
+    .replace(/\/+$/, '');
 }

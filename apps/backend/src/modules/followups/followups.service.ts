@@ -1,8 +1,10 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { LessThanOrEqual, Repository } from 'typeorm';
 import { FollowUp } from '@/database/entities/follow-up.entity';
 import { WorkflowQueue } from '@/database/entities/workflow-queue.entity';
+import { OutreachEmail } from '@/database/entities/outreach-email.entity';
+import { User } from '@/database/entities/user.entity';
 import {
   FollowUpStatus,
   FollowUpType,
@@ -23,16 +25,40 @@ const TERMINAL_STATUSES: PipelineStatusEntity[] = [
 
 @Injectable()
 export class FollowupsService {
+  private readonly logger = new Logger(FollowupsService.name);
+
   constructor(
     @InjectRepository(FollowUp) private readonly followUpRepo: Repository<FollowUp>,
     @InjectRepository(WorkflowQueue) private readonly queueRepo: Repository<WorkflowQueue>,
+    @InjectRepository(OutreachEmail) private readonly outreachRepo: Repository<OutreachEmail>,
+    @InjectRepository(User) private readonly userRepo: Repository<User>,
     private readonly pipelineService: PipelineService,
   ) {}
+
+  /**
+   * Un job d'envoi est-il déjà en file (PENDING/PROCESSING) pour cette relance ?
+   * Sans ce guard, le cron des relances (15 min) ré-enqueue une relance encore
+   * SCHEDULED tant que la workflow queue n'a pas fini de la traiter (5 items/30s) :
+   * chaque tick créait un email en double vers le prospect. Un job FAILED/DEAD
+   * ne compte pas — la relance redevient éligible au tick suivant (auto-retry).
+   */
+  private async hasLiveQueueJob(followUpId: string): Promise<boolean> {
+    const count = await this.queueRepo
+      .createQueryBuilder('wq')
+      .where('wq.workflowType = :wt', { wt: WorkflowType.FOLLOWUP })
+      .andWhere('wq.status IN (:...statuses)', {
+        statuses: [QueueStatus.PENDING, QueueStatus.PROCESSING],
+      })
+      .andWhere("wq.payload ->> 'followUpId' = :fid", { fid: followUpId })
+      .getCount();
+    return count > 0;
+  }
 
   async getFollowUps(
     userId: string,
     status?: FollowUpStatus,
     leadId?: string,
+    due?: boolean,
   ): Promise<FollowUp[]> {
     const qb = this.followUpRepo
       .createQueryBuilder('fu')
@@ -45,7 +71,11 @@ export class FollowupsService {
     if (leadId) {
       qb.andWhere('fu.leadId = :leadId', { leadId });
     }
+    if (due) {
+      qb.andWhere('fu.scheduledAt <= :now', { now: new Date() });
+    }
 
+    qb.leftJoinAndSelect('fu.lead', 'leadData');
     return qb.orderBy('fu.scheduledAt', 'ASC').getMany();
   }
 
@@ -69,8 +99,16 @@ export class FollowupsService {
 
     if (TERMINAL_STATUSES.includes(followUp.lead.pipelineStatus)) {
       followUp.status = FollowUpStatus.SKIPPED;
-      followUp.skipReason = 'Lead in terminal status';
+      // Affiché tel quel dans l'onglet Historique du centre de relances → FR
+      followUp.skipReason = 'Le lead a répondu ou le dossier est clos';
       await this.followUpRepo.save(followUp);
+      return;
+    }
+
+    // Anti-double-envoi : la relance reste SCHEDULED jusqu'à ce que le worker
+    // l'envoie réellement — ne jamais empiler un deuxième job pour la même.
+    if (await this.hasLiveQueueJob(followUpId)) {
+      this.logger.warn(`Follow-up ${followUpId} already queued — skipping duplicate enqueue`);
       return;
     }
 
@@ -90,7 +128,7 @@ export class FollowupsService {
     const statusMap: Record<FollowUpType, PipelineStatusEntity> = {
       [FollowUpType.FOLLOWUP_1]: PipelineStatusEntity.FOLLOWUP_1,
       [FollowUpType.FOLLOWUP_2]: PipelineStatusEntity.FOLLOWUP_2,
-      [FollowUpType.FINAL]: PipelineStatusEntity.FOLLOWUP_2,
+      [FollowUpType.FINAL]: PipelineStatusEntity.FOLLOWUP_2, // FINAL stays at FOLLOWUP_2 until reply moves it forward
     };
 
     await this.pipelineService.updateStatus(
@@ -104,7 +142,7 @@ export class FollowupsService {
     await this.followUpRepo
       .createQueryBuilder()
       .update(FollowUp)
-      .set({ status: FollowUpStatus.CANCELLED, skipReason: 'Manually cancelled' })
+      .set({ status: FollowUpStatus.CANCELLED, skipReason: 'Annulée manuellement' })
       .where('leadId = :leadId AND status = :status', {
         leadId,
         status: FollowUpStatus.SCHEDULED,
@@ -121,11 +159,38 @@ export class FollowupsService {
       .getOne();
 
     if (!followUp) {
-      throw new NotFoundException('Follow-up not found');
+      throw new NotFoundException('Relance introuvable.');
     }
 
     followUp.status = FollowUpStatus.CANCELLED;
-    followUp.skipReason = 'Cancelled by user';
+    followUp.skipReason = 'Annulée par vous';
+    return this.followUpRepo.save(followUp);
+  }
+
+  /**
+   * Reporte une relance planifiée de N jours.
+   * Base de calcul : la date planifiée si elle est future, sinon maintenant
+   * (une relance en retard reportée de 3 jours part dans 3 jours, pas hier).
+   */
+  async reschedule(userId: string, followUpId: string, days: number): Promise<FollowUp> {
+    const followUp = await this.followUpRepo
+      .createQueryBuilder('fu')
+      .innerJoin('fu.lead', 'lead')
+      .where('fu.id = :followUpId', { followUpId })
+      .andWhere('lead.userId = :userId', { userId })
+      .getOne();
+
+    if (!followUp) {
+      throw new NotFoundException('Relance introuvable.');
+    }
+    if (followUp.status !== FollowUpStatus.SCHEDULED) {
+      throw new BadRequestException(
+        'Seule une relance planifiée peut être reportée.',
+      );
+    }
+
+    const base = Math.max(new Date(followUp.scheduledAt).getTime(), Date.now());
+    followUp.scheduledAt = new Date(base + days * 86_400_000);
     return this.followUpRepo.save(followUp);
   }
 
@@ -138,7 +203,47 @@ export class FollowupsService {
       .getOne();
 
     if (!followUp) {
-      throw new NotFoundException('Follow-up not found');
+      throw new NotFoundException('Relance introuvable.');
+    }
+    // Une relance déjà envoyée/annulée/skippée ne doit pas être re-queuée
+    // (UI restée ouverte dans un autre onglet, double clic…) : cela créerait
+    // un job d'envoi en double vers le prospect.
+    if (followUp.status !== FollowUpStatus.SCHEDULED) {
+      throw new BadRequestException(
+        'Cette relance ne peut plus être envoyée (déjà envoyée, annulée ou ignorée).',
+      );
+    }
+
+    // Une relance déjà en file d'envoi (clic précédent, cron passé juste avant)
+    // ne doit pas créer un deuxième job — le prospect recevrait deux emails.
+    if (await this.hasLiveQueueJob(followUpId)) {
+      throw new BadRequestException(
+        "Cette relance est déjà en cours d'envoi — elle partira dans quelques instants.",
+      );
+    }
+
+    // Quota email : l'envoi manuel consomme un vrai email — même règle que
+    // l'email initial (les relances automatiques planifiées ne sont pas re-bloquées).
+    const user = await this.userRepo.findOne({ where: { id: userId } });
+    if (user) {
+      const today = new Date();
+      today.setHours(0, 0, 0, 0);
+      const tomorrow = new Date(today);
+      tomorrow.setDate(tomorrow.getDate() + 1);
+
+      const emailsToday = await this.outreachRepo
+        .createQueryBuilder('o')
+        .innerJoin('o.lead', 'l')
+        .where('l.userId = :userId', { userId })
+        .andWhere('o.sentAt >= :today', { today })
+        .andWhere('o.sentAt < :tomorrow', { tomorrow })
+        .getCount();
+
+      if (emailsToday >= user.emailQuotaDaily) {
+        throw new BadRequestException(
+          `Quota journalier d'emails atteint (${user.emailQuotaDaily}/jour). La relance restera planifiée — passez à un plan supérieur ou réessayez demain.`,
+        );
+      }
     }
 
     await this.processFollowUp(followUpId);

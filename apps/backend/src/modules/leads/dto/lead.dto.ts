@@ -1,15 +1,30 @@
 import {
   IsEmail,
   IsEnum,
+  IsIn,
   IsInt,
   IsOptional,
   IsString,
   IsUrl,
   Max,
   Min,
+  IsNotEmpty,
+  IsArray,
+  ArrayMaxSize,
 } from 'class-validator';
 import { Type } from 'class-transformer';
 import { LeadSourceEntity, PipelineStatusEntity } from '@/database/entities/enums';
+import { ActivityType } from '@/database/entities/lead-activity-log.entity';
+
+export class CreateActivityLogDto {
+  @IsEnum(ActivityType)
+  @IsOptional()
+  type?: ActivityType;
+
+  @IsString()
+  @IsNotEmpty()
+  content!: string;
+}
 
 export class CreateLeadDto {
   @IsString()
@@ -117,6 +132,34 @@ export class UpdateLeadDto {
   pipelineStatus?: PipelineStatusEntity;
 }
 
+export class ScanUrlsDto {
+  @IsArray()
+  @IsString({ each: true })
+  @ArrayMaxSize(20)
+  urls!: string[];
+
+  @IsString()
+  @IsOptional()
+  niche?: string;
+}
+
+export class DiscoverPlacesDto {
+  @IsString()
+  @IsNotEmpty()
+  query!: string;
+
+  @IsString()
+  @IsOptional()
+  location?: string;
+
+  @IsInt()
+  @Min(1)
+  @Max(20)
+  @IsOptional()
+  @Type(() => Number)
+  limit?: number;
+}
+
 export class LeadFilterDto {
   @IsString()
   @IsOptional()
@@ -138,6 +181,18 @@ export class LeadFilterDto {
   @IsOptional()
   source?: LeadSourceEntity;
 
+  @IsString()
+  @IsOptional()
+  tag?: string;
+
+  /** Leads "bloqués" : inactifs (updatedAt) depuis N jours, statuts actifs uniquement (hors WON/LOST) */
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(365)
+  @IsOptional()
+  staleDays?: number;
+
   @Type(() => Number)
   @IsInt()
   @Min(1)
@@ -150,4 +205,16 @@ export class LeadFilterDto {
   @Max(100)
   @IsOptional()
   limit?: number;
+
+  /** Column to sort by */
+  @IsString()
+  @IsIn(['createdAt', 'leadScore', 'companyName', 'updatedAt'])
+  @IsOptional()
+  sortBy?: 'createdAt' | 'leadScore' | 'companyName' | 'updatedAt';
+
+  /** Sort direction */
+  @IsString()
+  @IsIn(['ASC', 'DESC'])
+  @IsOptional()
+  sortOrder?: 'ASC' | 'DESC';
 }

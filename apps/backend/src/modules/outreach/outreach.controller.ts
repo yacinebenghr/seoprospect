@@ -1,4 +1,4 @@
-import { Body, Controller, Post, UseGuards } from '@nestjs/common';
+import { Body, Controller, Get, Post, Query, UseGuards } from '@nestjs/common';
 import { JwtAuthGuard } from '@/common/guards/jwt-auth.guard';
 import { CurrentUser, JwtUser } from '@/common/decorators/current-user.decorator';
 import { OutreachService } from './outreach.service';
@@ -12,5 +12,10 @@ export class OutreachController {
   @Post('send')
   send(@CurrentUser() user: JwtUser, @Body() dto: SendEmailDto) {
     return this.outreachService.sendEmail(user.userId, dto.leadId, dto.messageId);
+  }
+
+  @Get()
+  getByLead(@CurrentUser() user: JwtUser, @Query('leadId') leadId: string) {
+    return this.outreachService.getEmailsForLead(user.userId, leadId);
   }
 }

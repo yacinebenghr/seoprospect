@@ -2,10 +2,12 @@ import { Body, Controller, Post, Req, UnauthorizedException } from '@nestjs/comm
 import { Request } from 'express';
 import { createHmac, timingSafeEqual } from 'crypto';
 import { ConfigService } from '@nestjs/config';
+import { Throttle } from '@nestjs/throttler';
 import { InboundService } from './inbound.service';
 import { AppConfig } from '@/config/configuration';
 
 @Controller('inbound')
+@Throttle({ default: { limit: 100, ttl: 60_000 } })
 export class InboundController {
   constructor(
     private readonly inboundService: InboundService,
@@ -44,17 +46,27 @@ export class InboundController {
     const publicKey = this.config.get('sendgrid', { infer: true })?.webhookPublicKey;
     if (!publicKey) return;
 
-    const signature = req.headers['x-twilio-email-event-webhook-signature'];
-    const timestamp = req.headers['x-twilio-email-event-webhook-timestamp'];
+    const signature = req.headers['x-twilio-email-event-webhook-signature'] as string | undefined;
+    const timestamp = req.headers['x-twilio-email-event-webhook-timestamp'] as string | undefined;
 
     if (!signature || !timestamp) {
       throw new UnauthorizedException('Missing SendGrid signature headers');
     }
+
+    // SendGrid inbound parse uses HMAC-SHA256 with the webhook public key
+    const payload = timestamp + (req.body ? JSON.stringify(req.body) : '');
+    const expected = createHmac('sha256', publicKey).update(payload).digest('base64');
+    const expectedBuf = Buffer.from(expected);
+    const signatureBuf = Buffer.from(signature);
+    if (expectedBuf.length !== signatureBuf.length || !timingSafeEqual(expectedBuf, signatureBuf)) {
+      throw new UnauthorizedException('Invalid SendGrid signature');
+    }
   }
 
   private verifyMailgunSignature(body: Record<string, string>): void {
-    const apiKey = this.config.get('sendgrid', { infer: true })?.apiKey;
-    if (!apiKey) return;
+    // Mailgun uses its own dedicated webhook signing key, not the SendGrid API key
+    const signingKey = this.config.get('mailgun', { infer: true })?.webhookSigningKey;
+    if (!signingKey) return;
 
     const token = body['token'];
     const timestamp = body['timestamp'];
@@ -64,7 +76,7 @@ export class InboundController {
       throw new UnauthorizedException('Missing Mailgun signature fields');
     }
 
-    const expected = createHmac('sha256', apiKey)
+    const expected = createHmac('sha256', signingKey)
       .update(`${timestamp}${token}`)
       .digest('hex');
 

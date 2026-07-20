@@ -1,6 +1,7 @@
 import {
   Entity,
   Column,
+  Index,
   PrimaryGeneratedColumn,
   CreateDateColumn,
   ManyToOne,
@@ -46,8 +47,17 @@ export class Audit {
   @Column({ type: 'enum', enum: AuditStatusEntity, default: AuditStatusEntity.PENDING })
   status!: AuditStatusEntity;
 
+  /** Real failure reason (e.g. Claude API error) shown to the user instead of a generic message */
+  @Column({ name: 'last_error', nullable: true, type: 'text' })
+  lastError!: string | null;
+
   @Column({ name: 'generated_at', nullable: true, type: 'timestamptz' })
   generatedAt!: Date | null;
+
+  /** Signed token for public read-only sharing — null means not shared yet */
+  @Index('idx_audits_share_token', { unique: true, sparse: true })
+  @Column({ name: 'share_token', nullable: true, type: 'varchar', unique: true })
+  shareToken!: string | null;
 
   @CreateDateColumn({ name: 'created_at' })
   createdAt!: Date;

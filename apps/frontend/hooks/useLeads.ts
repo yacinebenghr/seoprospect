@@ -34,6 +34,8 @@ export function useCreateLead() {
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['leads'] });
+      // A new lead appears in the Kanban "Nouveau" column
+      queryClient.invalidateQueries({ queryKey: ['kanban'] });
     },
   });
 }
@@ -48,6 +50,8 @@ export function useUpdateLead() {
     onSuccess: (_data, { id }) => {
       queryClient.invalidateQueries({ queryKey: ['leads'] });
       queryClient.invalidateQueries({ queryKey: ['lead', id] });
+      // Company name / email shown on Kanban cards may have changed
+      queryClient.invalidateQueries({ queryKey: ['kanban'] });
     },
   });
 }
@@ -60,6 +64,11 @@ export function useDeleteLead() {
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['leads'] });
+      // Deleting a lead cascades to its audits, messages and follow-ups:
+      // keep the Kanban and the follow-up centre + dashboard counter in sync.
+      queryClient.invalidateQueries({ queryKey: ['kanban'] });
+      queryClient.invalidateQueries({ queryKey: ['followups'] });
+      queryClient.invalidateQueries({ queryKey: ['followups-due'] });
     },
   });
 }

@@ -6,7 +6,7 @@ import {
   ManyToOne,
   JoinColumn,
 } from 'typeorm';
-import { ToneEntity } from './enums';
+import { MessageStatusEntity, ToneEntity } from './enums';
 import { Lead } from './lead.entity';
 import { Audit } from './audit.entity';
 
@@ -35,20 +35,27 @@ export class Message {
   @Column({ type: 'enum', enum: ToneEntity, default: ToneEntity.PROFESSIONAL })
   tone!: ToneEntity;
 
-  @Column()
-  subject!: string;
+  @Column({ type: 'varchar', default: MessageStatusEntity.PENDING })
+  status!: MessageStatusEntity;
 
-  @Column({ name: 'first_message', type: 'text' })
-  firstMessage!: string;
+  /** Real failure reason (e.g. Claude API error) shown to the user when status is FAILED */
+  @Column({ name: 'last_error', nullable: true, type: 'text' })
+  lastError!: string | null;
 
-  @Column({ name: 'follow_up_1', type: 'text' })
-  followUp1!: string;
+  @Column({ nullable: true, type: 'varchar' })
+  subject!: string | null;
 
-  @Column({ name: 'follow_up_2', type: 'text' })
-  followUp2!: string;
+  @Column({ name: 'first_message', nullable: true, type: 'text' })
+  firstMessage!: string | null;
 
-  @Column({ name: 'final_follow_up', type: 'text' })
-  finalFollowUp!: string;
+  @Column({ name: 'follow_up_1', nullable: true, type: 'text' })
+  followUp1!: string | null;
+
+  @Column({ name: 'follow_up_2', nullable: true, type: 'text' })
+  followUp2!: string | null;
+
+  @Column({ name: 'final_follow_up', nullable: true, type: 'text' })
+  finalFollowUp!: string | null;
 
   @CreateDateColumn({ name: 'generated_at' })
   generatedAt!: Date;

@@ -33,6 +33,12 @@ export enum AuditStatusEntity {
   FAILED = 'FAILED',
 }
 
+export enum MessageStatusEntity {
+  PENDING = 'PENDING',
+  DONE = 'DONE',
+  FAILED = 'FAILED',
+}
+
 export enum WorkflowType {
   AUDIT = 'AUDIT',
   MESSAGE = 'MESSAGE',

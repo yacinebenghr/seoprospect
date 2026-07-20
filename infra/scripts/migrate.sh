@@ -12,7 +12,7 @@ echo "Running migrations from $MIGRATIONS_DIR..."
 
 for f in "$MIGRATIONS_DIR"/V*.sql; do
   echo "Running $f..."
-  psql "$DATABASE_URL" -f "$f"
+  psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f "$f"
 done
 
 echo "Migrations complete."

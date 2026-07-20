@@ -1,8 +1,8 @@
-import { Controller, Get, Param, Patch, Post, Query, UseGuards } from '@nestjs/common';
+import { Body, Controller, Get, Param, Patch, Post, Query, UseGuards } from '@nestjs/common';
 import { JwtAuthGuard } from '@/common/guards/jwt-auth.guard';
 import { CurrentUser, JwtUser } from '@/common/decorators/current-user.decorator';
 import { FollowupsService } from './followups.service';
-import { FilterFollowUpsDto } from './dto/followup.dto';
+import { FilterFollowUpsDto, RescheduleFollowUpDto } from './dto/followup.dto';
 
 @Controller('followups')
 @UseGuards(JwtAuthGuard)
@@ -11,12 +11,16 @@ export class FollowupsController {
 
   @Get()
   findAll(@CurrentUser() user: JwtUser, @Query() filter: FilterFollowUpsDto) {
-    return this.followupsService.getFollowUps(user.userId, filter.status, filter.leadId);
+    return this.followupsService.getFollowUps(user.userId, filter.status, filter.leadId, filter.due);
   }
 
-  @Get('due')
-  getDue() {
-    return this.followupsService.getDueFollowUps();
+  @Patch(':id/reschedule')
+  reschedule(
+    @CurrentUser() user: JwtUser,
+    @Param('id') id: string,
+    @Body() dto: RescheduleFollowUpDto,
+  ) {
+    return this.followupsService.reschedule(user.userId, id, dto.days);
   }
 
   @Patch(':id/cancel')

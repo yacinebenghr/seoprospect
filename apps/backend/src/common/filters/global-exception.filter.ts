@@ -55,18 +55,18 @@ export class GlobalExceptionFilter implements ExceptionFilter {
     if (exception instanceof QueryFailedError) {
       const driverError = exception.driverError as { code?: string };
       if (driverError?.code === '23505') {
-        return { statusCode: HttpStatus.CONFLICT, message: 'Resource already exists', timestamp };
+        return { statusCode: HttpStatus.CONFLICT, message: 'Cette ressource existe déjà (doublon détecté).', timestamp };
       }
-      return { statusCode: HttpStatus.INTERNAL_SERVER_ERROR, message: 'Database error', timestamp };
+      return { statusCode: HttpStatus.INTERNAL_SERVER_ERROR, message: 'Erreur interne de base de données. Réessayez dans un instant.', timestamp };
     }
 
     if (exception instanceof EntityNotFoundError) {
-      return { statusCode: HttpStatus.NOT_FOUND, message: 'Resource not found', timestamp };
+      return { statusCode: HttpStatus.NOT_FOUND, message: 'Ressource introuvable.', timestamp };
     }
 
     return {
       statusCode: HttpStatus.INTERNAL_SERVER_ERROR,
-      message: 'Internal server error',
+      message: 'Erreur interne du serveur. Réessayez dans un instant.',
       timestamp,
     };
   }
