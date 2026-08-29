@@ -10,7 +10,6 @@ import { Button } from '@/components/ui/button';
 import { TrendingUp, Users, Mail, Trophy, BarChart2, Clock, MailOpen, MailX, AlertCircle, RefreshCw, ExternalLink, ArrowUp, ArrowDown, Minus, Tag, Hourglass } from 'lucide-react';
 import { useQueryClient } from '@tanstack/react-query';
 import Link from 'next/link';
-import { Lead } from '@seoprospect/shared';
 
 interface FunnelStage {
   status: string;
@@ -124,25 +123,21 @@ export default function AnalyticsPage() {
     queryFn: async (): Promise<ConversionRates> => (await api.get('/analytics/conversion')).data,
   });
 
-  // Leads bloqués 14+ jours — filtre serveur staleDays (exclut WON/LOST côté
-  // backend, exact même au-delà de 200 leads via `total`).
+  // Leads bloqués 14+ jours — répartition par étape calculée exactement côté
+  // serveur (GROUP BY), quel que soit le volume. Avant, cette répartition
+  // était dérivée côté client d'un `/leads?staleDays=14&limit=200` : au-delà
+  // de 200 leads bloqués simultanément, la somme des chips par étape ne
+  // correspondait plus au total affiché juste au-dessus (lui exact) — voir
+  // AnalyticsService.getStaleLeadsBreakdown.
   const { data: staleData } = useQuery({
-    queryKey: ['stale-leads-check'],
-    queryFn: async (): Promise<{ rows: Lead[]; total: number }> => {
-      const { data } = await api.get('/leads', {
-        params: { staleDays: 14, sortBy: 'updatedAt', sortOrder: 'ASC', limit: 200, page: 1 },
-      });
-      return { rows: (data?.data ?? []) as Lead[], total: typeof data?.total === 'number' ? data.total : 0 };
-    },
+    queryKey: ['stale-leads-breakdown'],
+    queryFn: async (): Promise<{ total: number; byStage: Record<string, number> }> =>
+      (await api.get('/analytics/stale-breakdown')).data,
     staleTime: 5 * 60 * 1000,
   });
 
   const staleTotal = staleData?.total ?? 0;
-  // Group stale leads by stage for display (sur les 200 premiers)
-  const staleByStage = (staleData?.rows ?? []).reduce<Record<string, number>>((acc, l) => {
-    acc[l.pipelineStatus] = (acc[l.pipelineStatus] ?? 0) + 1;
-    return acc;
-  }, {});
+  const staleByStage = staleData?.byStage ?? {};
 
   const isLoading = metricsLoading || funnelLoading;
   const isError = metricsError || funnelError;
@@ -451,8 +446,12 @@ export default function AnalyticsPage() {
           </CardHeader>
           <CardContent>
             <div className="space-y-3">
-              {niches.map((n) => {
+              {(() => {
+                // Calculé une seule fois avant la boucle plutôt qu'à chaque
+                // itération (Math.max(...niches.map(...)) ré-exécuté N fois pour
+                // N niches — coût négligeable ici mais inutile).
                 const maxLeads = Math.max(...niches.map((x) => x.leadCount), 1);
+                return niches.map((n) => {
                 const barWidth = (n.leadCount / maxLeads) * 100;
                 const scoreColor = n.avgScore >= 70 ? 'text-green-600' : n.avgScore >= 40 ? 'text-yellow-600' : n.avgScore > 0 ? 'text-red-500' : 'text-muted-foreground';
                 return (
@@ -486,7 +485,8 @@ export default function AnalyticsPage() {
                     </div>
                   </div>
                 );
-              })}
+                });
+              })()}
             </div>
             <p className="text-xs text-muted-foreground mt-4">
               Score SEO moyen · ✓ = leads gagnés dans cette niche

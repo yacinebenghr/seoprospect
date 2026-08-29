@@ -7,7 +7,7 @@ import { Skeleton } from '@/components/ui/skeleton';
 import { useQueryClient } from '@tanstack/react-query';
 import { Card, CardContent } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
-import { Columns, AlertCircle, RefreshCw, Compass, Plus } from 'lucide-react';
+import { Columns, AlertCircle, RefreshCw, Compass, Plus, Info } from 'lucide-react';
 import Link from 'next/link';
 
 const PHASE_GROUPS = [
@@ -156,6 +156,24 @@ export default function PipelinePage() {
           </div>
         ))}
       </div>
+
+      {/* Le board ne charge que les leads les plus récemment modifiés
+          (voir PipelineService.getKanban) — au-delà d'un certain volume
+          (surtout des WON/LOST clos de longue date), certains leads inactifs
+          depuis longtemps peuvent ne pas apparaître ici. */}
+      {kanban?.truncated && (
+        <div className="flex items-start gap-2 mb-4 px-3 py-2.5 bg-blue-50 border border-blue-200 rounded-lg text-sm text-blue-800">
+          <Info className="h-4 w-4 mt-0.5 shrink-0" />
+          <span>
+            Seuls les {totalLeads} leads les plus récemment actifs sont affichés sur{' '}
+            {kanban.totalLeadsCount} au total. Pour retrouver un lead plus ancien (souvent gagné/perdu
+            de longue date), utilisez la{' '}
+            <Link href="/leads" className="underline font-medium">
+              liste des leads
+            </Link>.
+          </span>
+        </div>
+      )}
 
       {kanban && <KanbanBoard board={kanban} />}
     </div>

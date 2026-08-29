@@ -40,14 +40,14 @@ const PIPELINE_STATUS_OPTIONS: { value: string; label: string }[] = [
   { value: 'LOST', label: 'Perdu ✗' },
 ];
 
-const TAG_COLORS: { value: string; className: string }[] = [
-  { value: 'gray',   className: 'bg-gray-100 text-gray-700' },
-  { value: 'blue',   className: 'bg-blue-100 text-blue-700' },
-  { value: 'green',  className: 'bg-green-100 text-green-700' },
-  { value: 'red',    className: 'bg-red-100 text-red-700' },
-  { value: 'violet', className: 'bg-violet-100 text-violet-700' },
-  { value: 'orange', className: 'bg-orange-100 text-orange-700' },
-  { value: 'teal',   className: 'bg-teal-100 text-teal-700' },
+const TAG_COLORS: { value: string; label: string; className: string }[] = [
+  { value: 'gray',   label: 'gris',   className: 'bg-gray-100 text-gray-700' },
+  { value: 'blue',   label: 'bleu',   className: 'bg-blue-100 text-blue-700' },
+  { value: 'green',  label: 'vert',   className: 'bg-green-100 text-green-700' },
+  { value: 'red',    label: 'rouge',  className: 'bg-red-100 text-red-700' },
+  { value: 'violet', label: 'violet', className: 'bg-violet-100 text-violet-700' },
+  { value: 'orange', label: 'orange', className: 'bg-orange-100 text-orange-700' },
+  { value: 'teal',   label: 'sarcelle', className: 'bg-teal-100 text-teal-700' },
 ];
 
 interface OutreachEmail {
@@ -167,20 +167,29 @@ export default function LeadDetailPage() {
     },
   });
 
-  const { data: latestMessage } = useQuery({
+  const { data: messagesForDetail } = useQuery({
     queryKey: ['latest-message-detail', id],
-    queryFn: async (): Promise<Message | null> => {
+    queryFn: async (): Promise<Message[]> => {
       const { data } = await api.get('/messages', { params: { leadId: id } }).catch(() => ({ data: [] }));
-      return Array.isArray(data) ? (data[0] ?? null) : null;
+      return Array.isArray(data) ? data : [];
     },
     enabled: !!id,
     // Poll while a message is being generated so the "Dernier message" card flips
     // to DONE/FAILED without a manual refresh.
     refetchInterval: (query) => {
-      const status = (query.state.data as Message | null | undefined)?.status;
-      return status === 'PENDING' ? 3000 : false;
+      const latest = (query.state.data as Message[] | undefined)?.[0];
+      return latest?.status === 'PENDING' ? 3000 : false;
     },
   });
+  // La carte "Dernier message" doit refléter la tentative la plus récente
+  // (PENDING/FAILED inclus). Mais le nudge "Prêt à envoyer" ci-dessous doit
+  // rester gated sur une séquence réellement envoyable — si une régénération
+  // échoue, `latestMessage` devient FAILED alors qu'une séquence DONE plus
+  // ancienne peut toujours exister et être envoyée. Même bug que celui corrigé
+  // le 25/07 dans messages/page.tsx (`messages.find(m => m.status === 'DONE')`),
+  // qui avait sa propre requête séparée non alignée avec celle-ci.
+  const latestMessage = messagesForDetail?.[0] ?? null;
+  const latestDoneMessage = messagesForDetail?.find((m) => m.status === 'DONE') ?? null;
 
   const { data: timeline } = useQuery({
     queryKey: ['timeline', id],
@@ -295,7 +304,7 @@ export default function LeadDetailPage() {
     onError: (err) => toast({ title: 'Erreur', description: serverMessage(err, 'Impossible d\'ajouter le tag. Réessayez.'), variant: 'destructive' }),
   });
 
-  const { mutate: removeTag } = useMutation({
+  const { mutate: removeTag, isPending: removingTag } = useMutation({
     mutationFn: (tagId: string) => api.delete(`/leads/${id}/tags/${tagId}`),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['tags', id] });
@@ -431,7 +440,7 @@ export default function LeadDetailPage() {
               return (
                 <span className={`text-xs flex items-center gap-1 ${isStale ? 'text-orange-500' : 'text-muted-foreground'}`}>
                   <Clock className="h-3 w-3" />
-                  {isStale ? `Inactif depuis ${daysSince}j` : `Mis à jour il y a ${daysSince === 0 ? 'aujourd\'hui' : `${daysSince}j`}`}
+                  {isStale ? `Inactif depuis ${daysSince}j` : daysSince === 0 ? 'Mis à jour aujourd\'hui' : `Mis à jour il y a ${daysSince}j`}
                 </span>
               );
             })()}
@@ -543,10 +552,14 @@ export default function LeadDetailPage() {
                           className={`inline-flex items-center gap-1 text-xs px-2 py-0.5 rounded-full font-medium ${colorDef.className} group cursor-default`}
                         >
                           {tag.name}
+                          {/* Toujours visible < lg : un bouton hover-only est
+                              inatteignable au tactile (mobile/tablette). */}
                           <button
-                            className="opacity-0 group-hover:opacity-100 ml-0.5 hover:text-red-600 transition-opacity"
+                            className="lg:opacity-0 lg:group-hover:opacity-100 focus-visible:opacity-100 ml-0.5 hover:text-red-600 disabled:opacity-40 transition-opacity"
                             onClick={() => removeTag(tag.id)}
+                            disabled={removingTag}
                             title="Supprimer le tag"
+                            aria-label={`Supprimer le tag ${tag.name}`}
                           >
                             ×
                           </button>
@@ -562,7 +575,9 @@ export default function LeadDetailPage() {
                               key={c.value}
                               onClick={() => setTagColor(c.value)}
                               className={`w-4 h-4 rounded-full ${c.className} border-2 ${tagColor === c.value ? 'border-gray-700' : 'border-transparent'}`}
-                              title={c.value}
+                              title={c.label}
+                              aria-label={`Couleur ${c.label}`}
+                              aria-pressed={tagColor === c.value}
                             />
                           ))}
                         </div>
@@ -574,7 +589,9 @@ export default function LeadDetailPage() {
                             value={tagInput}
                             onChange={(e) => setTagInput(e.target.value)}
                             onKeyDown={(e) => {
-                              if (e.key === 'Enter' && tagInput.trim()) addTag();
+                              // Guard !addingTag : Entrée maintenue/répétée pendant la
+                              // requête créerait le même tag en double.
+                              if (e.key === 'Enter' && tagInput.trim() && !addingTag) addTag();
                               if (e.key === 'Escape') { setShowTagInput(false); setTagInput(''); }
                             }}
                           />
@@ -804,10 +821,13 @@ export default function LeadDetailPage() {
                                 })}
                               </p>
                             </div>
+                            {/* Toujours visible < lg : un bouton hover-only est
+                                inatteignable au tactile (mobile/tablette). */}
                             <button
-                              className="shrink-0 opacity-0 group-hover:opacity-100 text-muted-foreground hover:text-red-500 transition-opacity"
+                              className="shrink-0 lg:opacity-0 lg:group-hover:opacity-100 focus-visible:opacity-100 text-muted-foreground hover:text-red-500 transition-opacity"
                               onClick={() => setConfirmDeleteActivityId(log.id)}
                               title="Supprimer"
+                              aria-label="Supprimer cette entrée d'activité"
                             >
                               <Trash2 className="h-3.5 w-3.5" />
                             </button>
@@ -962,8 +982,9 @@ export default function LeadDetailPage() {
             </Card>
           )}
 
-          {/* Nudge: message ready (DONE only — a PENDING/FAILED message is not sendable) */}
-          {latestMessage?.status === 'DONE' && outreachEmails && outreachEmails.length === 0 && lead.contactEmail && (
+          {/* Nudge: message ready — gated on latestDoneMessage (not latestMessage) so a
+              FAILED regeneration attempt doesn't hide a still-sendable earlier sequence. */}
+          {latestDoneMessage && outreachEmails && outreachEmails.length === 0 && lead.contactEmail && (
             <Card className="border-blue-200 bg-blue-50/40">
               <CardContent className="py-4">
                 <div className="flex items-start gap-3">
@@ -1079,7 +1100,7 @@ export default function LeadDetailPage() {
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
-            <AlertDialogCancel onClick={() => setConfirmDeleteActivityId(null)}>Annuler</AlertDialogCancel>
+            <AlertDialogCancel onClick={() => setConfirmDeleteActivityId(null)} disabled={deletingActivity}>Annuler</AlertDialogCancel>
             <AlertDialogAction
               className="bg-red-600 hover:bg-red-700"
               onClick={() => confirmDeleteActivityId && deleteActivity(confirmDeleteActivityId)}
@@ -1101,7 +1122,7 @@ export default function LeadDetailPage() {
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
-            <AlertDialogCancel onClick={() => setConfirmDelete(false)}>Annuler</AlertDialogCancel>
+            <AlertDialogCancel onClick={() => setConfirmDelete(false)} disabled={deleting}>Annuler</AlertDialogCancel>
             <AlertDialogAction
               className="bg-red-600 hover:bg-red-700"
               onClick={() => deleteLead()}

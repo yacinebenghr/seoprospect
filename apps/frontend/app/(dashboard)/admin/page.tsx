@@ -20,6 +20,19 @@ import {
   ShieldAlert,
 } from 'lucide-react';
 
+interface AdminUserRow {
+  id: string;
+  email: string;
+  fullName: string;
+  planType: string;
+  isActive: boolean;
+  createdAt: string;
+  leadCount: number;
+  auditCount: number;
+  emailCount: number;
+  lastActivityAt: string | null;
+}
+
 interface AdminStats {
   users: {
     total: number;
@@ -49,6 +62,23 @@ const PLAN_COLORS: Record<string, string> = {
   PRO: 'bg-violet-100 text-violet-700',
   AGENCY: 'bg-amber-100 text-amber-700',
 };
+
+/** « il y a 3 j », « il y a 2 h », « à l'instant » — pour la colonne activité. */
+function relativeTime(iso: string | null): string {
+  if (!iso) return '—';
+  const diffMs = Date.now() - new Date(iso).getTime();
+  if (diffMs < 0) return '—';
+  const minutes = Math.floor(diffMs / 60_000);
+  if (minutes < 1) return "à l'instant";
+  if (minutes < 60) return `il y a ${minutes} min`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `il y a ${hours} h`;
+  const days = Math.floor(hours / 24);
+  if (days < 30) return `il y a ${days} j`;
+  const months = Math.floor(days / 30);
+  if (months < 12) return `il y a ${months} mois`;
+  return `il y a ${Math.floor(months / 12)} an${Math.floor(months / 12) > 1 ? 's' : ''}`;
+}
 
 function StatRow({ label, value, sub, icon: Icon, color }: {
   label: string;
@@ -80,6 +110,13 @@ export default function AdminPage() {
     refetchInterval: 30_000,
   });
 
+  // Tableau utilisateurs : moins volatil que les stats — pas de refetch 30 s.
+  const { data: users, isLoading: usersLoading, isError: usersError } = useQuery({
+    queryKey: ['admin-users'],
+    queryFn: async (): Promise<AdminUserRow[]> => (await api.get('/admin/users')).data,
+    staleTime: 60_000,
+  });
+
   const isAccessDenied =
     isError &&
     (error as { response?: { status?: number } })?.response?.status === 403;
@@ -91,6 +128,7 @@ export default function AdminPage() {
         <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
           {Array.from({ length: 4 }).map((_, i) => <Skeleton key={i} className="h-48" />)}
         </div>
+        <Skeleton className="h-64" />
       </div>
     );
   }
@@ -161,7 +199,15 @@ export default function AdminPage() {
           <Button
             variant="outline"
             size="sm"
-            onClick={() => queryClient.invalidateQueries({ queryKey: ['admin-stats'] })}
+            onClick={() => {
+              // Le tableau "admin-users" a son propre staleTime (60s, moins
+              // volatil que les stats) et n'était jamais rafraîchi par ce
+              // bouton ni par le refetchInterval de 30s — un admin cliquant
+              // "Actualiser" pour vérifier l'activité récente d'un compte
+              // précis ne voyait jamais l'effet de son clic sur ce tableau.
+              queryClient.invalidateQueries({ queryKey: ['admin-stats'] });
+              queryClient.invalidateQueries({ queryKey: ['admin-users'] });
+            }}
           >
             <RefreshCw className="h-3.5 w-3.5 mr-1.5" />
             Actualiser
@@ -285,6 +331,79 @@ export default function AdminPage() {
           </CardContent>
         </Card>
       </div>
+
+      {/* Users table */}
+      <Card>
+        <CardHeader className="pb-3">
+          <CardTitle className="text-sm flex items-center gap-2">
+            <Users className="h-4 w-4 text-blue-500" />
+            Utilisateurs — activité par compte
+            {users && users.length >= 200 && (
+              <Badge variant="outline" className="text-xs ml-auto">200 plus récents</Badge>
+            )}
+          </CardTitle>
+        </CardHeader>
+        <CardContent>
+          {usersLoading ? (
+            <div className="space-y-2">
+              {Array.from({ length: 5 }).map((_, i) => <Skeleton key={i} className="h-10" />)}
+            </div>
+          ) : usersError ? (
+            <div className="py-8 text-center space-y-3">
+              <AlertCircle className="h-8 w-8 text-red-400 mx-auto" />
+              <p className="text-sm text-muted-foreground">Impossible de charger la liste des utilisateurs.</p>
+              <Button variant="outline" size="sm" onClick={() => queryClient.invalidateQueries({ queryKey: ['admin-users'] })}>
+                <RefreshCw className="h-3.5 w-3.5 mr-1.5" />
+                Réessayer
+              </Button>
+            </div>
+          ) : !users || users.length === 0 ? (
+            <p className="py-8 text-center text-sm text-muted-foreground">Aucun utilisateur inscrit.</p>
+          ) : (
+            <div className="overflow-x-auto -mx-6 px-6">
+              <table className="w-full text-sm min-w-[640px]">
+                <thead>
+                  <tr className="text-left text-xs text-muted-foreground border-b">
+                    <th className="pb-2 font-medium">Utilisateur</th>
+                    <th className="pb-2 font-medium">Plan</th>
+                    <th className="pb-2 font-medium text-right">Leads</th>
+                    <th className="pb-2 font-medium text-right">Audits</th>
+                    <th className="pb-2 font-medium text-right">Emails</th>
+                    <th className="pb-2 font-medium">Inscrit</th>
+                    <th className="pb-2 font-medium">Dernière activité</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {users.map((u) => (
+                    <tr key={u.id} className="border-b last:border-0 hover:bg-gray-50/60">
+                      <td className="py-2.5 pr-3">
+                        <p className={`font-medium truncate max-w-[180px] ${u.isActive ? 'text-gray-900' : 'text-gray-400 line-through'}`} title={u.fullName}>
+                          {u.fullName}
+                        </p>
+                        <p className="text-xs text-muted-foreground truncate max-w-[180px]" title={u.email}>{u.email}</p>
+                      </td>
+                      <td className="py-2.5 pr-3">
+                        <span className={`inline-block px-2 py-0.5 rounded-full text-xs font-medium ${PLAN_COLORS[u.planType] ?? 'bg-gray-100 text-gray-700'}`}>
+                          {u.planType}
+                        </span>
+                      </td>
+                      <td className="py-2.5 pr-3 text-right font-medium">{u.leadCount}</td>
+                      <td className="py-2.5 pr-3 text-right font-medium">{u.auditCount}</td>
+                      <td className="py-2.5 pr-3 text-right font-medium">{u.emailCount}</td>
+                      <td className="py-2.5 pr-3 text-xs text-muted-foreground whitespace-nowrap">
+                        {new Date(u.createdAt).toLocaleDateString('fr-FR', { day: 'numeric', month: 'short', year: 'numeric' })}
+                      </td>
+                      <td className="py-2.5 text-xs text-muted-foreground whitespace-nowrap">
+                        {relativeTime(u.lastActivityAt)}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </CardContent>
+      </Card>
     </div>
   );
 }

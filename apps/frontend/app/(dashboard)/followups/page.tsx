@@ -1,7 +1,7 @@
 'use client';
 
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { useState } from 'react';
+import { useState, type Dispatch, type SetStateAction } from 'react';
 import Link from 'next/link';
 import axios from 'axios';
 import api from '@/lib/api';
@@ -101,8 +101,19 @@ export default function FollowUpsPage() {
   const { toast } = useToast();
   const queryClient = useQueryClient();
   const [cancelId, setCancelId] = useState<string | null>(null);
-  const [sendingId, setSendingId] = useState<string | null>(null);
-  const [reschedulingId, setReschedulingId] = useState<string | null>(null);
+  // Set (pas un simple id) : deux lignes différentes envoyées/reportées en
+  // parallèle (clic sur A, puis sur B avant que la requête de A ne réponde)
+  // ne doivent pas se marcher dessus. Avec un seul id partagé, cliquer sur B
+  // pendant que A est en vol réactivait silencieusement le bouton de A (plus
+  // égal à sendingId) — un second clic sur A pouvait alors déclencher un
+  // VRAI double-envoi de relance au même prospect avant que la première
+  // requête n'ait eu le temps de committer (même famille de course que le
+  // double envoi d'email initial corrigé le 29/07, ici côté UI plutôt que
+  // DB — voir aussi idx_workflow_queue_unique_live_followup, V24, le rempart
+  // ajouté côté backend pour le même scénario). Même pattern que
+  // `pendingAuditIds` dans leads/page.tsx.
+  const [sendingIds, setSendingIds] = useState<Set<string>>(new Set());
+  const [reschedulingIds, setReschedulingIds] = useState<Set<string>>(new Set());
 
   const { data: followUps, isLoading, isError } = useQuery({
     queryKey: ['followups'],
@@ -151,6 +162,15 @@ export default function FollowUpsPage() {
     },
   });
 
+  const addId = (setter: Dispatch<SetStateAction<Set<string>>>, id: string) =>
+    setter((prev) => new Set(prev).add(id));
+  const removeId = (setter: Dispatch<SetStateAction<Set<string>>>, id: string) =>
+    setter((prev) => {
+      const next = new Set(prev);
+      next.delete(id);
+      return next;
+    });
+
   const { mutate: sendNow } = useMutation({
     mutationFn: (id: string) => api.post(`/followups/${id}/send-now`),
     onSuccess: (_, id) => {
@@ -167,14 +187,14 @@ export default function FollowUpsPage() {
       // L'envoi étant asynchrone (~30 s), l'historique sera resynchronisé
       // naturellement — on l'invalide quand même pour le prochain focus.
       queryClient.invalidateQueries({ queryKey: ['followups-history'] });
-      setSendingId(null);
+      removeId(setSendingIds, id);
       toast({
         title: 'Relance en file d\'envoi',
         description: 'Elle partira dans quelques instants.',
       });
     },
-    onError: (err) => {
-      setSendingId(null);
+    onError: (err, id) => {
+      removeId(setSendingIds, id);
       toast({
         title: 'Erreur lors de l\'envoi',
         description: serverMessage(err, 'La relance n\'a pas pu être envoyée. Réessayez.'),
@@ -188,11 +208,11 @@ export default function FollowUpsPage() {
       const { data } = await api.patch(`/followups/${id}/reschedule`, { days });
       return data as { scheduledAt: string };
     },
-    onSuccess: (updated, { days }) => {
+    onSuccess: (updated, { id, days }) => {
       queryClient.invalidateQueries({ queryKey: ['followups'] });
       // Une relance due reportée n'est plus "due" → compteur dashboard
       queryClient.invalidateQueries({ queryKey: ['followups-due'] });
-      setReschedulingId(null);
+      removeId(setReschedulingIds, id);
       // Le backend calcule la nouvelle date depuis max(scheduledAt, maintenant) :
       // on affiche la date réelle plutôt qu'un "+N jours" ambigu pour une relance en retard.
       const newDate = updated?.scheduledAt
@@ -205,8 +225,8 @@ export default function FollowUpsPage() {
         description: newDate ? `Nouvel envoi prévu le ${newDate}.` : undefined,
       });
     },
-    onError: (err) => {
-      setReschedulingId(null);
+    onError: (err, { id }) => {
+      removeId(setReschedulingIds, id);
       toast({
         title: 'Erreur',
         description: serverMessage(err, 'Impossible de reporter la relance'),
@@ -311,6 +331,19 @@ export default function FollowUpsPage() {
               {items.map((fu) => {
                 const typeInfo = TYPE_LABELS[fu.type] ?? { label: fu.type, color: 'bg-gray-100 text-gray-600' };
                 const isOverdue = new Date(fu.scheduledAt) < new Date();
+                // Envoi et report agissent tous les deux sur la MÊME relance
+                // en base — sans ce garde combiné, rien n'empêchait de cliquer
+                // "Reporter" sur une ligne pendant que son "Envoyer" est encore
+                // en vol (l'envoi est asynchrone, ~30 s, cf. commentaire de
+                // sendNow ci-dessus) : le PATCH /reschedule pouvait alors
+                // réussir et changer scheduledAt, mais le job d'envoi déjà en
+                // file partait quand même juste après — la relance était
+                // envoyée immédiatement malgré le report, sans aucun signal à
+                // l'utilisateur que son report n'avait servi à rien. Et
+                // symétriquement, "Envoyer" restait cliquable pendant qu'un
+                // report était en vol. On désactive donc les deux actions dès
+                // que L'UNE OU L'AUTRE est en cours pour cette ligne.
+                const rowBusy = sendingIds.has(fu.id) || reschedulingIds.has(fu.id);
                 return (
                   <Card
                     key={fu.id}
@@ -366,11 +399,11 @@ export default function FollowUpsPage() {
                       <div className="flex gap-2 shrink-0">
                         <Button
                           size="sm"
-                          onClick={() => { setSendingId(fu.id); sendNow(fu.id); }}
-                          disabled={sendingId === fu.id}
+                          onClick={() => { addId(setSendingIds, fu.id); sendNow(fu.id); }}
+                          disabled={rowBusy}
                           className={isOverdue ? 'bg-orange-600 hover:bg-orange-700' : ''}
                         >
-                          {sendingId === fu.id ? (
+                          {sendingIds.has(fu.id) ? (
                             <><span className="h-3.5 w-3.5 mr-1.5 animate-spin inline-block border-2 border-white border-t-transparent rounded-full" />Envoi...</>
                           ) : (
                             <><Send className="h-3.5 w-3.5 mr-1.5" />Envoyer</>
@@ -382,10 +415,10 @@ export default function FollowUpsPage() {
                               size="sm"
                               variant="outline"
                               className="px-2"
-                              disabled={reschedulingId === fu.id}
+                              disabled={rowBusy}
                               title="Reporter cette relance"
                             >
-                              {reschedulingId === fu.id ? (
+                              {reschedulingIds.has(fu.id) ? (
                                 <Loader2 className="h-3.5 w-3.5 animate-spin sm:mr-1" />
                               ) : (
                                 <CalendarClock className="h-3.5 w-3.5 sm:mr-1" />
@@ -397,7 +430,7 @@ export default function FollowUpsPage() {
                             {[1, 3, 7].map((days) => (
                               <DropdownMenuItem
                                 key={days}
-                                onClick={() => { setReschedulingId(fu.id); reschedule({ id: fu.id, days }); }}
+                                onClick={() => { addId(setReschedulingIds, fu.id); reschedule({ id: fu.id, days }); }}
                               >
                                 Reporter de {days} jour{days > 1 ? 's' : ''}
                               </DropdownMenuItem>
@@ -538,7 +571,7 @@ export default function FollowUpsPage() {
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
-            <AlertDialogCancel>Garder la relance</AlertDialogCancel>
+            <AlertDialogCancel disabled={cancelling}>Garder la relance</AlertDialogCancel>
             <AlertDialogAction
               className="bg-red-600 hover:bg-red-700"
               onClick={() => cancelId && cancel(cancelId)}

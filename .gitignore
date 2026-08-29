@@ -11,3 +11,14 @@ ssl/
 .turbo
 *.tsbuildinfo
 .pnpm-store
+# Config locale de l'outil Claude Code — spécifique à la machine du
+# développeur (allowlist de commandes) et a contenu par le passé une clé
+# secrète Stripe de test en clair. Ne doit jamais être commit.
+.claude/settings.local.json
+
+# Fichiers temporaires 0-octet laissés par les tentatives `pnpm install`
+# échouées (EPERM sur le mount FUSE du sandbox de dev) — documenté depuis de
+# nombreuses sessions dans DAILY_LOG.md. Ne peuvent pas être supprimés depuis
+# ce même sandbox (permission refusée), donc au moins ignorés par git pour ne
+# plus polluer `git status` à chaque session.
+_tmp_*_*

@@ -66,9 +66,27 @@ export function CsvImport({ onSuccess }: CsvImportProps) {
       }),
   });
 
+  // Doit rester alignée avec la limite Multer côté backend
+  // (`FileInterceptor('file', { limits: { fileSize: ... } })` dans leads.controller.ts).
+  const MAX_FILE_SIZE = 10 * 1024 * 1024;
+
   const handleFile = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
-    if (file) importCsv(file);
+    if (file) {
+      // Rejet immédiat côté client : évite d'attendre la fin de l'upload
+      // (potentiellement long sur mobile) pour découvrir que le fichier est
+      // trop volumineux — le backend le rejetterait de toute façon.
+      if (file.size > MAX_FILE_SIZE) {
+        toast({
+          title: 'Fichier trop volumineux',
+          description: `"${file.name}" dépasse la limite de 10 Mo. Réduisez le fichier ou scindez-le en plusieurs imports.`,
+          variant: 'destructive',
+        });
+        e.target.value = '';
+        return;
+      }
+      importCsv(file);
+    }
     // Reset so selecting the same file again re-triggers onChange
     e.target.value = '';
   };
@@ -96,7 +114,7 @@ export function CsvImport({ onSuccess }: CsvImportProps) {
               <p className="text-sm font-medium">Cliquez pour choisir un fichier CSV</p>
               <p className="text-xs text-muted-foreground mt-1">
                 Colonnes requises : <code className="font-mono">company_name</code>,{' '}
-                <code className="font-mono">website</code> — 5 Mo max
+                <code className="font-mono">website</code> — 10 Mo max
               </p>
               <p className="text-xs text-muted-foreground/70 mt-0.5">
                 Optionnelles : niche, city, country, contact_name, contact_email, phone, notes

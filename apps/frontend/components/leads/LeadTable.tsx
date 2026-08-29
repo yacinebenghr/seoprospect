@@ -205,6 +205,7 @@ export function LeadTable({
                           size="sm"
                           className="h-7 w-7 p-0 text-violet-600 hover:bg-violet-50"
                           title={pendingAuditIds?.has(lead.id) ? 'Audit en cours…' : 'Lancer un audit SEO'}
+                          aria-label={pendingAuditIds?.has(lead.id) ? `Audit en cours pour ${lead.companyName}` : `Lancer un audit SEO pour ${lead.companyName}`}
                           disabled={pendingAuditIds?.has(lead.id)}
                           onClick={() => onAudit(lead.id)}
                         >
@@ -220,6 +221,7 @@ export function LeadTable({
                           size="sm"
                           className="h-7 w-7 p-0 text-blue-600 hover:bg-blue-50"
                           title="Générer un message"
+                          aria-label={`Générer un message pour ${lead.companyName}`}
                           onClick={() => onMessage(lead.id)}
                         >
                           <MessageSquare className="h-3.5 w-3.5" />
@@ -231,6 +233,7 @@ export function LeadTable({
                           size="sm"
                           className="h-7 w-7 p-0 text-red-500 hover:bg-red-50"
                           title="Supprimer ce lead"
+                          aria-label={`Supprimer ${lead.companyName}`}
                           onClick={() => onDelete(lead.id)}
                         >
                           <Trash2 className="h-3.5 w-3.5" />

@@ -4,10 +4,9 @@ import {
   Logger,
   NotFoundException,
 } from '@nestjs/common';
-import { promises as dns } from 'dns';
 import * as nodemailer from 'nodemailer';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository } from 'typeorm';
+import { IsNull, QueryFailedError, Repository } from 'typeorm';
 import { ConfigService } from '@nestjs/config';
 import { OutreachEmail } from '@/database/entities/outreach-email.entity';
 import { FollowUp } from '@/database/entities/follow-up.entity';
@@ -25,6 +24,8 @@ import {
 import { LeadsRepository } from '@/modules/leads/leads.repository';
 import { AppConfig } from '@/config/configuration';
 import { PipelineService } from '@/modules/pipeline/pipeline.service';
+import { checkEmailDeliverability } from '@/common/utils/email-deliverability.util';
+import { getDayBoundaries } from '@/common/utils/timezone.util';
 
 @Injectable()
 export class OutreachService {
@@ -57,10 +58,10 @@ export class OutreachService {
     // Enforce daily email quota
     const user = await this.userRepo.findOne({ where: { id: userId } });
     if (user) {
-      const today = new Date();
-      today.setHours(0, 0, 0, 0);
-      const tomorrow = new Date(today);
-      tomorrow.setDate(tomorrow.getDate() + 1);
+      // Bornes de journée en heure de Paris (marché cible), pas en heure
+      // locale du serveur — sinon un serveur en UTC réinitialiserait le
+      // quota à 1h/2h du matin heure française au lieu de minuit.
+      const { start: today, end: tomorrow } = getDayBoundaries();
 
       const emailsToday = await this.outreachRepo
         .createQueryBuilder('o')
@@ -88,7 +89,15 @@ export class OutreachService {
     // Guard against duplicate sends : re-cliquer "Envoyer" (double-clic, onglet
     // resté ouvert, retour navigateur) enverrait le même email au prospect ET
     // re-planifierait 3 relances supplémentaires (J+3/J+7/J+14 en double).
-    const alreadySent = await this.outreachRepo.findOne({ where: { messageId } });
+    // Scopé par leadId + type IS NULL (email initial), PAS par messageId :
+    // "Régénérer les messages" après un envoi crée une toute nouvelle ligne
+    // Message (id différent) — un check sur messageId seul laissait passer un
+    // second "email 1" vers le même prospect (et re-planifiait 3 relances de
+    // plus), même bug de fond que le double abonnement Stripe corrigé le 22/07.
+    const alreadySent = await this.outreachRepo.findOne({
+      where: { leadId, type: IsNull() },
+      order: { sentAt: 'DESC' },
+    });
     if (alreadySent) {
       const sentDate = alreadySent.sentAt
         ? new Date(alreadySent.sentAt).toLocaleDateString('fr-FR', {
@@ -205,7 +214,28 @@ export class OutreachService {
       providerMessageId,
       provider,
     });
-    await this.outreachRepo.save(outreachEmail);
+    try {
+      await this.outreachRepo.save(outreachEmail);
+    } catch (err: unknown) {
+      // Dernier rempart contre un double envoi concurrent (cf.
+      // idx_outreach_emails_unique_initial_send, migration V22) : le check
+      // ci-dessus (SELECT puis décision) n'est pas atomique — deux requêtes
+      // simultanées pour le même lead peuvent toutes deux le franchir avant
+      // qu'aucune n'ait committé. L'email vient déjà de partir chez le
+      // prospect à ce stade (providerMessageId ci-dessus) ; on ne peut pas le
+      // rappeler, mais on empêche au moins la double planification de
+      // relances et on informe l'utilisateur avec un message actionnable au
+      // lieu du générique "doublon détecté" du filtre d'exceptions global.
+      if (err instanceof QueryFailedError && (err.driverError as { code?: string })?.code === '23505') {
+        this.logger.error(
+          `Duplicate outreach email detected at DB level for lead ${leadId} despite passing the pre-send check — likely a race condition (concurrent send).`,
+        );
+        throw new BadRequestException(
+          "Un email initial vient d'être enregistré pour ce lead par une autre requête (double-clic ou onglet concurrent) — vérifiez l'historique d'envoi avant de renvoyer.",
+        );
+      }
+      throw err;
+    }
 
     await this.pipelineService.updateStatus(
       leadId,
@@ -237,37 +267,12 @@ export class OutreachService {
    * that the domain has at least one MX record, which rules out typos like
    * @gmaill.com or non-existent domains. This protects sender reputation
    * against hard bounces before we even hit SendGrid.
+   * Logique partagée avec le worker de relances (voir email-deliverability.util.ts).
    */
   private async validateEmailDeliverability(email: string): Promise<void> {
-    const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-    if (!emailRegex.test(email)) {
-      throw new BadRequestException(
-        `L'adresse email "${email}" est invalide. Vérifiez le format.`,
-      );
-    }
-
-    const domain = email.split('@')[1].toLowerCase();
-
-    try {
-      const records = await dns.resolveMx(domain);
-      if (!records || records.length === 0) {
-        throw new BadRequestException(
-          `Le domaine "${domain}" n'a pas d'enregistrement MX — cet email rebondirait. Vérifiez l'adresse.`,
-        );
-      }
-    } catch (err: unknown) {
-      // dns.resolveMx throws ENOTFOUND / ENODATA for non-existent domains
-      const code = (err as NodeJS.ErrnoException).code;
-      if (code === 'ENOTFOUND' || code === 'ENODATA' || code === 'ESERVFAIL') {
-        throw new BadRequestException(
-          `Le domaine "${domain}" n'existe pas ou n'accepte pas d'emails. Vérifiez l'adresse de contact.`,
-        );
-      }
-      // Re-throw if it's our own BadRequestException
-      if (err instanceof BadRequestException) throw err;
-      // For unexpected DNS errors (network timeout, etc.) we log and let through
-      // to avoid blocking sends on infra issues
-      this.logger.warn(`MX lookup failed for ${domain} (non-blocking): ${String(err)}`);
+    const result = await checkEmailDeliverability(email);
+    if (!result.valid) {
+      throw new BadRequestException(result.reason);
     }
   }
 

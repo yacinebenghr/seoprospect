@@ -197,9 +197,20 @@ export class LeadsService {
         ),
       );
 
-      const newLeads = leads.filter(
-        (l) => !existingWebsites.has(this.normaliseWebsite(l.website)),
-      );
+      const newLeads: Lead[] = [];
+      for (const l of leads) {
+        if (existingWebsites.has(this.normaliseWebsite(l.website))) {
+          // Avant ce correctif, ces lignes étaient comptées dans `skipped`
+          // sans aucun message — contrairement aux deux autres causes de
+          // rejet ci-dessus (colonne manquante, doublon dans le fichier),
+          // qui expliquent chacune la ligne concernée. Une agence important
+          // un CSV où la majorité des lignes existent déjà en base voyait un
+          // simple `skipped: N` sans savoir lesquelles ni pourquoi.
+          result.errors.push(`${l.companyName} (${l.website}) : lead déjà existant, ignoré`);
+        } else {
+          newLeads.push(l);
+        }
+      }
       result.skipped += leads.length - newLeads.length;
 
       if (newLeads.length > 0) {
@@ -288,12 +299,16 @@ export class LeadsService {
       if (r.status === 'fulfilled') results.push(r.value);
     }
 
-    // Mark domains that are already in the user's leads
+    // Mark domains that are already in the user's leads. Doit utiliser la même
+    // normalisation (minuscule + sans www.) que scanUrls/discoverWithPlaces —
+    // une comparaison brute laissait passer un faux "non ajouté" pour un lead
+    // existant stocké avec une casse différente ou un préfixe www., invitant
+    // à re-cliquer "Ajouter" sur un prospect déjà dans le pipeline.
     const websites = await this.leadsRepo.findWebsitesByUserId(userId);
-    const existingWebsites = new Set(websites.map((w) => w.replace(/^https?:\/\//, '').replace(/\/$/, '')));
+    const existingWebsites = new Set(websites.map((w) => this.normaliseWebsite(w)));
 
     for (const p of results) {
-      p.alreadyAdded = existingWebsites.has(p.domain);
+      p.alreadyAdded = existingWebsites.has(this.normaliseWebsite(p.domain));
     }
 
     return results.sort((a, b) => (a.seoScore ?? 100) - (b.seoScore ?? 100)); // worst SEO first = best prospects
@@ -503,9 +518,19 @@ export class LeadsService {
       'created_at',
     ];
 
+    // Neutralise l'injection de formule CSV (OWASP) : un lead importé ou saisi
+    // dont un champ (nom, notes...) commence par =, +, -, @, tab ou retour
+    // chariot est interprété comme une formule par Excel/Google Sheets à
+    // l'ouverture du fichier exporté — vecteur classique d'exécution de
+    // commande ou d'exfiltration via une formule externe. On préfixe d'une
+    // apostrophe pour forcer une lecture en texte brut.
+    const FORMULA_PREFIXES = ['=', '+', '-', '@', '\t', '\r'];
     const escape = (value: string | null | undefined): string => {
       if (value == null) return '';
-      const str = String(value);
+      let str = String(value);
+      if (FORMULA_PREFIXES.some((p) => str.startsWith(p))) {
+        str = `'${str}`;
+      }
       if (str.includes(',') || str.includes('"') || str.includes('\n')) {
         return `"${str.replace(/"/g, '""')}"`;
       }
@@ -626,15 +651,27 @@ export class LeadsService {
     }
   }
 
-  /** Get all distinct tag names used by a user (for autocomplete) */
-  async getUserTags(userId: string): Promise<string[]> {
+  /** Get all distinct tag names (with color) used by a user, for autocomplete */
+  async getUserTags(userId: string): Promise<{ name: string; color: string }[]> {
+    // Pas de DISTINCT sur (name, color) : un même nom de tag peut avoir été créé
+    // avec des couleurs différentes sur des leads différents (aucune contrainte
+    // d'unicité sur lead_tags.name côté utilisateur) — DISTINCT porterait sur la
+    // paire complète et renverrait plusieurs entrées pour un même nom.
     const tags = await this.tagRepo
       .createQueryBuilder('t')
-      .select('DISTINCT t.name', 'name')
+      .select('t.name', 'name')
       .addSelect('t.color', 'color')
       .where('t.user_id = :userId', { userId })
       .orderBy('t.name', 'ASC')
+      .addOrderBy('t.created_at', 'DESC')
       .getRawMany<{ name: string; color: string }>();
-    return tags.map((t) => t.name);
+
+    // Déduplication en mémoire par nom, en gardant la couleur de l'occurrence
+    // la plus récente (cohérent avec le tri addOrderBy ci-dessus).
+    const byName = new Map<string, string>();
+    for (const t of tags) {
+      if (!byName.has(t.name)) byName.set(t.name, t.color);
+    }
+    return Array.from(byName.entries()).map(([name, color]) => ({ name, color }));
   }
 }

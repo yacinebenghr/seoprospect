@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useCallback, useEffect } from 'react';
+import { Suspense, useState, useCallback, useEffect } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useLeads } from '@/hooks/useLeads';
@@ -78,7 +78,7 @@ const TAG_COLOR_DOT: Record<string, string> = {
   teal: 'bg-teal-400',
 };
 
-export default function LeadsPage() {
+function LeadsPageContent() {
   const router = useRouter();
   const searchParams = useSearchParams();
   const { toast } = useToast();
@@ -123,6 +123,12 @@ export default function LeadsPage() {
       setSortBy('updatedAt');
       setSortOrder('ASC');
     }
+    // Deeplink « ?new=1 » (CTA « Ajouter un lead » du dashboard) : ouvrir
+    // directement le formulaire de création au lieu de laisser l'utilisateur
+    // chercher le bouton une seconde fois.
+    if (searchParams.get('new') === '1') {
+      setCreateOpen(true);
+    }
     setPage(1);
   }, [searchParams]);
   const [page, setPage] = useState(1);
@@ -150,6 +156,20 @@ export default function LeadsPage() {
     },
   });
 
+  // Même cache que la Sidebar (clé partagée ['daily-usage']) : lu ici sans
+  // requête réseau supplémentaire tant qu'il est frais (staleTime 30s). Sert
+  // à éviter un audit groupé qui spamme N requêtes vouées à échouer en 400
+  // dès que le quota journalier est dépassé (l'utilisateur ne verrait qu'un
+  // toast générique "X lancés, Y échecs" sans comprendre pourquoi).
+  const { data: usage } = useQuery({
+    queryKey: ['daily-usage'],
+    queryFn: async () => {
+      const { data } = await api.get('/analytics/usage');
+      return data as { auditsToday: number; auditQuotaDaily: number };
+    },
+    staleTime: 30_000,
+  });
+
   const { data, isLoading, isError } = useLeads({
     search: debouncedSearch || undefined,
     status: status !== 'all' ? status : undefined,
@@ -161,6 +181,17 @@ export default function LeadsPage() {
     sortBy,
     sortOrder,
   });
+
+  // Supprimer le dernier lead d'une page (suppression simple ou groupée) rendait
+  // la page courante vide alors que des leads existent toujours sur les pages
+  // précédentes — l'utilisateur retombait sur un faux "Aucun lead ne correspond
+  // à ces filtres". On recale sur la dernière page valide dès que le total connu
+  // ne la couvre plus.
+  useEffect(() => {
+    if (data && data.totalPages > 0 && page > data.totalPages) {
+      setPage(data.totalPages);
+    }
+  }, [data, page]);
 
   const leads = data?.data ?? [];
 
@@ -469,7 +500,29 @@ export default function LeadsPage() {
           </Badge>
           <Button
             size="sm"
-            onClick={() => bulkAudit(Array.from(selectedIds))}
+            onClick={() => {
+              const ids = Array.from(selectedIds);
+              if (usage) {
+                const remaining = Math.max(0, usage.auditQuotaDaily - usage.auditsToday);
+                if (remaining <= 0) {
+                  toast({
+                    title: 'Quota journalier d\'audits atteint',
+                    description: `Vous avez déjà utilisé ${usage.auditsToday}/${usage.auditQuotaDaily} audits aujourd'hui. Passez à un plan supérieur pour continuer.`,
+                    variant: 'destructive',
+                  });
+                  return;
+                }
+                if (ids.length > remaining) {
+                  toast({
+                    title: `Seuls ${remaining} audit${remaining > 1 ? 's' : ''} seront lancés`,
+                    description: `Votre quota journalier ne permet plus que ${remaining} audit${remaining > 1 ? 's' : ''} (${usage.auditsToday}/${usage.auditQuotaDaily} déjà utilisés).`,
+                  });
+                  bulkAudit(ids.slice(0, remaining));
+                  return;
+                }
+              }
+              bulkAudit(ids);
+            }}
             disabled={bulkAuditing}
           >
             <Zap className="h-3.5 w-3.5 mr-1.5" />
@@ -596,12 +649,13 @@ export default function LeadsPage() {
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
-            <AlertDialogCancel>Annuler</AlertDialogCancel>
+            <AlertDialogCancel disabled={bulkDeleting}>Annuler</AlertDialogCancel>
             <AlertDialogAction
               className="bg-red-600 hover:bg-red-700"
+              disabled={bulkDeleting}
               onClick={() => { setBulkDeleteOpen(false); bulkDelete(Array.from(selectedIds)); }}
             >
-              Supprimer définitivement
+              {bulkDeleting ? 'Suppression...' : 'Supprimer définitivement'}
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>
@@ -617,7 +671,7 @@ export default function LeadsPage() {
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
-            <AlertDialogCancel onClick={() => setDeleteId(null)}>Annuler</AlertDialogCancel>
+            <AlertDialogCancel disabled={deleting} onClick={() => setDeleteId(null)}>Annuler</AlertDialogCancel>
             <AlertDialogAction
               className="bg-red-600 hover:bg-red-700"
               disabled={deleting}
@@ -629,5 +683,16 @@ export default function LeadsPage() {
         </AlertDialogContent>
       </AlertDialog>
     </div>
+  );
+}
+
+// useSearchParams (deeplinks ?status/?niche/?stale/?new=1) exige une frontière
+// Suspense au build (prerender statique) — même pattern que /login et /signup.
+// Sans elle, `next build` échoue avec missing-suspense-with-csr-bailout.
+export default function LeadsPage() {
+  return (
+    <Suspense fallback={null}>
+      <LeadsPageContent />
+    </Suspense>
   );
 }

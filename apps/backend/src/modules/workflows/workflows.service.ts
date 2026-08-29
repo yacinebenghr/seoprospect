@@ -28,13 +28,14 @@ export class WorkflowsService {
     await this.queueRepo.update(id, { status: QueueStatus.DONE });
   }
 
-  async markFailed(id: string, error: string): Promise<void> {
+  async markFailed(id: string, error: string): Promise<WorkflowQueue | null> {
     const item = await this.queueRepo.findOne({ where: { id } });
-    if (!item) return;
+    if (!item) return null;
 
     item.lastError = error;
     item.scheduleNextAttempt();
     await this.queueRepo.save(item);
+    return item;
   }
 
   async findDueItems(): Promise<WorkflowQueue[]> {

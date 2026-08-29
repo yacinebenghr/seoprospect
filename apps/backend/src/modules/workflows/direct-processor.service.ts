@@ -20,9 +20,12 @@ import {
   TriggeredByEntity,
 } from '@/database/entities/enums';
 import { PipelineService } from '@/modules/pipeline/pipeline.service';
+import { RealtimeBroadcastService } from '@/modules/pipeline/realtime-broadcast.service';
 import { AppConfig } from '@/config/configuration';
 import { AuditIssue, QuickWin } from '@seoprospect/shared';
 import { WorkflowQueue } from '@/database/entities/workflow-queue.entity';
+import { checkEmailDeliverability } from '@/common/utils/email-deliverability.util';
+import { getDayBoundaries } from '@/common/utils/timezone.util';
 
 interface ClaudeMessage {
   content: Array<{ type: string; text: string }>;
@@ -40,6 +43,7 @@ export class DirectProcessorService {
     @InjectRepository(OutreachEmail) private readonly outreachEmailRepo: Repository<OutreachEmail>,
     @InjectRepository(User) private readonly userRepo: Repository<User>,
     private readonly pipelineService: PipelineService,
+    private readonly realtime: RealtimeBroadcastService,
     private readonly config: ConfigService<AppConfig>,
   ) {}
 
@@ -193,6 +197,19 @@ Return ONLY a JSON object with this exact structure (no markdown, no code fences
     audit.generatedAt = new Date();
     await this.auditRepo.save(audit);
 
+    // Canal scopé par utilisateur (jamais de canal global : fuite trans-tenant).
+    // Le canal par lead reste non scopé : l'id du lead est un UUID connu du seul
+    // propriétaire et le payload ne contient que ce même id.
+    const auditLead = await this.leadRepo.findOne({ where: { id: leadId } });
+    if (auditLead) {
+      void this.realtime.broadcast(`user:${auditLead.userId}:audit-updates`, 'update', {
+        id: audit.id,
+        status: 'DONE',
+        lead_id: leadId,
+      });
+    }
+    void this.realtime.broadcast(`audits:${leadId}`, 'update', { leadId });
+
     await this.pipelineService.updateStatus(
       leadId,
       PipelineStatusEntity.AUDIT_READY,
@@ -220,8 +237,15 @@ Return ONLY a JSON object with this exact structure (no markdown, no code fences
     const niche = lead?.niche ?? 'digital business';
     const contactName = lead?.contactName ?? '';
 
+    // Defense in depth : messages.service.ts::generateMessage valide déjà que
+    // auditId appartient à ce leadId avant d'enqueuer — mais le payload de la
+    // queue est une donnée non fiable en soi (aucune requête DB n'a jamais
+    // vérifié qu'il n'a pas été altéré entre l'enqueue et le traitement).
+    // Sans le filtre `leadId` ici, un audit d'un autre lead (ou d'un autre
+    // compte) chargé par erreur ferait fuiter son `salesAngle` (argumentaire
+    // commercial confidentiel) dans la séquence générée pour CE lead.
     const audit = auditId
-      ? await this.auditRepo.findOne({ where: { id: auditId } })
+      ? await this.auditRepo.findOne({ where: { id: auditId, leadId } })
       : await this.auditRepo.findOne({
           where: { leadId, status: AuditStatusEntity.DONE },
           order: { createdAt: 'DESC' },
@@ -310,6 +334,22 @@ Return ONLY a JSON object (no markdown, no code fences):
       return;
     }
 
+    // Même garde-fou que l'email initial (outreach.service.ts) : sans elle,
+    // une relance J+3/J+7/J+14 partait vers n'importe quel domaine — y compris
+    // une faute de frappe ou un domaine inexistant — sans jamais être vérifiée,
+    // au risque d'un hard bounce (réputation d'expéditeur irréversible). Ignorée
+    // (pas d'exception) : c'est un worker automatique, pas une action utilisateur.
+    const deliverability = await checkEmailDeliverability(lead.contactEmail);
+    if (!deliverability.valid) {
+      followUp.status = FollowUpStatus.SKIPPED;
+      followUp.skipReason = deliverability.reason ?? 'Adresse email invalide — relance non envoyée';
+      await this.followUpRepo.save(followUp);
+      this.logger.warn(
+        `Follow-up ${followUpId} skipped for lead ${leadId} — deliverability check failed: ${deliverability.reason}`,
+      );
+      return;
+    }
+
     const bodyByType: Record<FollowUpType, string> = {
       [FollowUpType.FOLLOWUP_1]: message.followUp1 ?? '',
       [FollowUpType.FOLLOWUP_2]: message.followUp2 ?? '',
@@ -317,6 +357,56 @@ Return ONLY a JSON object (no markdown, no code fences):
     };
     const body = bodyByType[type] ?? '';
     const subject = `Re: ${message.subject}`;
+
+    // Garde défensive : un corps vide (édition manuelle vidée par erreur puis
+    // sauvegardée, ou une régénération partiellement échouée) ne doit jamais
+    // partir chez le prospect — ce worker automatique n'a personne pour s'en
+    // rendre compte avant l'envoi, contrairement à l'écran Messages qui bloque
+    // désormais la sauvegarde d'un champ vide (messages.service.ts::updateMessage).
+    if (!body.trim()) {
+      followUp.status = FollowUpStatus.SKIPPED;
+      followUp.skipReason = 'Contenu de la relance vide — relance non envoyée';
+      await this.followUpRepo.save(followUp);
+      this.logger.warn(`Follow-up ${followUpId} skipped for lead ${leadId} — empty body`);
+      return;
+    }
+
+    // Quota journalier d'emails : l'envoi initial (outreach.service.ts) et
+    // l'envoi manuel de relance (followups.service.ts::sendNow) vérifient déjà
+    // emailQuotaDaily avant d'envoyer, mais ce worker automatique (J+3/J+7/J+14)
+    // ne le faisait jamais — un utilisateur FREE qui envoie 30 emails initiaux
+    // en une journée verrait quand même partir toutes ses relances des jours
+    // suivants sans aucune limite, contournant entièrement le quota qui est le
+    // principal levier de monétisation (GAP-03/GAP-06).
+    // Contrairement au corps vide ci-dessus (config cassée, définitive), un
+    // quota atteint est TRANSITOIRE — il se réinitialise le lendemain. On ne
+    // marque donc PAS la relance SKIPPED (état terminal, jamais reconsidéré) :
+    // on la laisse SCHEDULED et on retourne simplement sans envoyer. Le tick
+    // suivant du scheduler (15 min, cf. `hasLiveQueueJob`/`getDueFollowUps`
+    // dans followups.service.ts) la retrouvera toujours SCHEDULED et la
+    // ré-enqueuera automatiquement — elle partira dès que le quota du jour le
+    // permet, sans intervention. Le badge "en retard" du Centre de relances
+    // (déjà basé sur `scheduledAt`) rend ce délai visible entre-temps.
+    const sender = await this.userRepo.findOne({ where: { id: lead.userId } });
+    if (sender) {
+      // Bornes de journée en heure de Paris — voir timezone.util.ts.
+      const { start: today, end: tomorrow } = getDayBoundaries();
+
+      const emailsToday = await this.outreachEmailRepo
+        .createQueryBuilder('o')
+        .innerJoin('o.lead', 'l')
+        .where('l.userId = :userId', { userId: sender.id })
+        .andWhere('o.sentAt >= :today', { today })
+        .andWhere('o.sentAt < :tomorrow', { tomorrow })
+        .getCount();
+
+      if (emailsToday >= sender.emailQuotaDaily) {
+        this.logger.warn(
+          `Follow-up ${followUpId} deferred (not sent, stays SCHEDULED) for lead ${leadId} — daily email quota reached for user ${sender.id}, will retry on next scheduler tick`,
+        );
+        return;
+      }
+    }
 
     // Même stratégie d'envoi que l'email initial (outreach.service) :
     // SMTP personnalisé de l'utilisateur > SendGrid global > simulation dev.

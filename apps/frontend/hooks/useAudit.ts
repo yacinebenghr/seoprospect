@@ -55,19 +55,10 @@ export function useAuditRealtime(leadId: string) {
       const supabase = createClient();
       const channel = supabase
         .channel(`audits:${leadId}`)
-        .on(
-          'postgres_changes',
-          {
-            event: '*',
-            schema: 'public',
-            table: 'audits',
-            filter: `lead_id=eq.${leadId}`,
-          },
-          () => {
-            queryClient.invalidateQueries({ queryKey: ['lead-audits', leadId] });
-            queryClient.invalidateQueries({ queryKey: ['lead', leadId] });
-          },
-        )
+        .on('broadcast', { event: 'update' }, () => {
+          queryClient.invalidateQueries({ queryKey: ['lead-audits', leadId] });
+          queryClient.invalidateQueries({ queryKey: ['lead', leadId] });
+        })
         .subscribe();
 
       channelRef.current = channel;

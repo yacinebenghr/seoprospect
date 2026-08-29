@@ -9,7 +9,7 @@ import {
 import { JwtService } from '@nestjs/jwt';
 import { InjectRepository } from '@nestjs/typeorm';
 import { ConfigService } from '@nestjs/config';
-import { Repository } from 'typeorm';
+import { QueryFailedError, Repository } from 'typeorm';
 import * as bcrypt from 'bcrypt';
 import { randomBytes, createHash } from 'crypto';
 import { User } from '@/database/entities/user.entity';
@@ -84,7 +84,21 @@ export class AuthService {
       passwordHash,
       fullName: dto.fullName,
     });
-    await this.userRepo.save(user);
+    try {
+      await this.userRepo.save(user);
+    } catch (err: unknown) {
+      // Dernier rempart contre une course d'inscriptions concurrentes (cf.
+      // idx_users_unique_email_lower, migration V25) : le check ci-dessus
+      // (SELECT puis décision) n'est pas atomique — deux inscriptions
+      // simultanées avec la même adresse peuvent toutes deux le franchir
+      // avant qu'aucune n'ait committé son INSERT.
+      if (err instanceof QueryFailedError && (err.driverError as { code?: string })?.code === '23505') {
+        throw new ConflictException(
+          'Un compte existe déjà avec cette adresse email. Connectez-vous ou utilisez « Mot de passe oublié ».',
+        );
+      }
+      throw err;
+    }
 
     return this.generateTokens(user);
   }
@@ -204,7 +218,17 @@ export class AuthService {
       user.fullName = dto.fullName;
     }
 
-    await this.userRepo.save(user);
+    try {
+      await this.userRepo.save(user);
+    } catch (err: unknown) {
+      // Même dernier rempart que signup() ci-dessus (idx_users_unique_email_lower,
+      // V25) : deux mises à jour de profil concurrentes vers la même nouvelle
+      // adresse pourraient toutes deux franchir le check ci-dessus.
+      if (err instanceof QueryFailedError && (err.driverError as { code?: string })?.code === '23505') {
+        throw new ConflictException('Cet email est déjà utilisé par un autre compte');
+      }
+      throw err;
+    }
     return this.toSafeUser(user);
   }
 

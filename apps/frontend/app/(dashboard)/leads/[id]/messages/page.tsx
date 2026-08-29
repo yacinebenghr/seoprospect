@@ -133,10 +133,18 @@ export default function MessagesPage() {
     },
   });
 
-  const message = messages?.[0] ?? null;
-  const isPending = message?.status === 'PENDING';
-  const isFailed = message?.status === 'FAILED';
-  const isDone = message?.status === 'DONE';
+  const latestMessage = messages?.[0] ?? null;
+  const isPending = latestMessage?.status === 'PENDING';
+  const isFailed = latestMessage?.status === 'FAILED';
+  // Chaque "Régénérer" crée une NOUVELLE ligne Message (nouvel id) au lieu
+  // d'écraser l'ancienne — si cette tentative échoue, `messages[0]` est la
+  // ligne FAILED (sans contenu) alors que la séquence générée avec succès la
+  // fois précédente existe toujours en base. Afficher `messages[0]` seul
+  // rendait cette séquence invisible et injoignable (y compris si elle avait
+  // déjà été envoyée). On affiche donc la dernière version DONE, avec la
+  // bannière d'échec au-dessus si la dernière tentative en date a échoué.
+  const message = messages?.find((m) => m.status === 'DONE') ?? null;
+  const isDone = !!message;
 
   // Emails déjà envoyés pour ce lead — pour afficher l'état "Envoyé" et
   // empêcher un double envoi depuis l'UI (le backend le bloque aussi).
@@ -148,9 +156,12 @@ export default function MessagesPage() {
     },
     enabled: !!id,
   });
-  const sentEmail = message
-    ? outreachEmails?.find((o) => o.messageId === message.id) ?? null
-    : null;
+  // L'email initial est rattaché au lead, pas à une révision de message
+  // précise : `type` est null uniquement pour l'email 1. Chercher par
+  // messageId le masquait après une régénération (nouvel id) et laissait
+  // croire qu'aucun email n'était encore parti — le bouton "Envoyer" aurait
+  // réapparu pour un lead déjà contacté.
+  const sentEmail = outreachEmails?.find((o) => !o.type) ?? null;
 
   useEffect(() => {
     setEdits({});
@@ -172,9 +183,25 @@ export default function MessagesPage() {
   const { mutate: saveEdits, isPending: saving } = useMutation({
     mutationFn: async () => {
       if (!message?.id) throw new Error('No message');
-      // Miroir du guard backend : un objet vide ferait échouer l'envoi plus tard.
+      // Miroir du guard backend : un objet vide ferait échouer l'envoi plus
+      // tard — soit immédiatement (email 1, bloqué par outreach.service.ts),
+      // soit bien pire pour les relances : `processFollowUp` les envoie
+      // automatiquement des jours plus tard sans repasser par cet écran, un
+      // corps vide partirait donc silencieusement chez le prospect.
       if (edits.subject !== undefined && edits.subject.trim().length === 0) {
         throw new Error("L'objet de l'email ne peut pas être vide.");
+      }
+      const bodyFieldLabels: Record<string, string> = {
+        firstMessage: "Le contenu de l'email 1",
+        followUp1: 'Le contenu de la relance 1',
+        followUp2: 'Le contenu de la relance 2',
+        finalFollowUp: 'Le contenu de la relance finale',
+      };
+      for (const [field, label] of Object.entries(bodyFieldLabels)) {
+        const value = edits[field as MessageKey];
+        if (value !== undefined && value.trim().length === 0) {
+          throw new Error(`${label} ne peut pas être vide.`);
+        }
       }
       return (await api.patch(`/messages/${message.id}`, edits)).data;
     },
@@ -475,10 +502,17 @@ export default function MessagesPage() {
           <CardContent className="py-8 text-center space-y-3">
             <AlertTriangle className="h-8 w-8 text-red-400 mx-auto" />
             <div>
-              <p className="font-semibold text-gray-900">Génération échouée</p>
-              <p className="text-sm text-muted-foreground mt-1 max-w-md mx-auto">
-                {message?.lastError ?? "Une erreur est survenue pendant la génération."}
+              <p className="font-semibold text-gray-900">
+                {message ? 'La régénération a échoué' : 'Génération échouée'}
               </p>
+              <p className="text-sm text-muted-foreground mt-1 max-w-md mx-auto">
+                {latestMessage?.lastError ?? "Une erreur est survenue pendant la génération."}
+              </p>
+              {message && (
+                <p className="text-xs text-muted-foreground mt-2">
+                  La séquence générée précédemment reste disponible ci-dessous et n&apos;a pas été affectée.
+                </p>
+              )}
             </div>
             <Button size="sm" variant="outline" onClick={() => generateMessage()} disabled={generating}>
               {generating ? <Loader2 className="h-3.5 w-3.5 mr-1.5 animate-spin" /> : null}
@@ -594,14 +628,28 @@ export default function MessagesPage() {
                   </Link>
                 </div>
               ) : hasEmail ? (
-                <Button
-                  size="sm"
-                  onClick={() => sendEmail()}
-                  disabled={sending}
-                >
-                  {sending ? <Loader2 className="h-3.5 w-3.5 mr-1.5 animate-spin" /> : <Send className="h-3.5 w-3.5 mr-1.5" />}
-                  {sending ? 'Envoi…' : 'Envoyer l\'email 1'}
-                </Button>
+                <div className="flex items-center gap-2">
+                  <Button
+                    size="sm"
+                    onClick={() => sendEmail()}
+                    disabled={sending || isDirty}
+                    title={isDirty ? 'Sauvegardez vos modifications avant d\'envoyer.' : undefined}
+                  >
+                    {sending ? <Loader2 className="h-3.5 w-3.5 mr-1.5 animate-spin" /> : <Send className="h-3.5 w-3.5 mr-1.5" />}
+                    {sending ? 'Envoi…' : 'Envoyer l\'email 1'}
+                  </Button>
+                  {isDirty && (
+                    // Sans ce garde, cliquer "Envoyer" enverrait le contenu encore
+                    // SAUVEGARDÉ en base (le backend relit `message.subject`/
+                    // `firstMessage` depuis la DB, pas le brouillon à l'écran) —
+                    // le prospect recevrait l'ancienne version alors que l'écran
+                    // affiche le brouillon édité. Même famille de bug que le
+                    // test SMTP corrigé le 28/07 dans les Paramètres.
+                    <p className="text-xs text-amber-700">
+                      Sauvegardez vos modifications avant d&apos;envoyer.
+                    </p>
+                  )}
+                </div>
               ) : lead ? (
                 // Affiché seulement quand le lead est chargé ET sans email —
                 // pendant le chargement, ce bouton serait mensonger.
@@ -709,7 +757,11 @@ export default function MessagesPage() {
         </Card>
       )}
 
-      {!isGenerating && !message && (
+      {/* Masqué si une génération vient d'échouer : la carte d'échec ci-dessus
+          a déjà son propre bouton "Réessayer" pour la même action — afficher
+          les deux revient à proposer deux CTA empilés et redondants pour un
+          lead qui n'a encore jamais eu de génération réussie. */}
+      {!isGenerating && !isFailed && !message && (
         <Card>
           <CardContent className="py-12 text-center space-y-3">
             <p className="font-medium text-gray-700">Aucun message généré</p>

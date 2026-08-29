@@ -78,11 +78,20 @@ interface DailyUsage {
  */
 function QuotaBanner({ usage }: { usage: DailyUsage }) {
   const router = useRouter();
-  const { startCheckout, checkoutPending } = useBilling({
+  const { startCheckout, checkoutPending, openPortal, portalPending } = useBilling({
     // Stripe non configuré → la page Settings propose le fallback email
     onStripeUnavailable: () => router.push('/settings#plans-section'),
   });
   const target = nextPlan(usage.planType);
+  // Un abonné existant ne doit JAMAIS repasser par Checkout (cela créerait un
+  // second abonnement Stripe = double facturation) : son changement de plan
+  // passe par le portail de facturation, avec prorata automatique.
+  const isPaidPlan = usage.planType !== 'FREE';
+  const upgradePending = isPaidPlan ? portalPending : checkoutPending;
+  const triggerUpgrade = () => {
+    if (isPaidPlan) openPortal();
+    else if (target) startCheckout(target);
+  };
 
   const auditExhausted = usage.auditsToday >= usage.auditQuotaDaily;
   const emailExhausted = usage.emailsToday >= usage.emailQuotaDaily;
@@ -97,10 +106,10 @@ function QuotaBanner({ usage }: { usage: DailyUsage }) {
         size="sm"
         variant={variant}
         className={className}
-        disabled={checkoutPending}
-        onClick={() => startCheckout(target)}
+        disabled={upgradePending}
+        onClick={triggerUpgrade}
       >
-        {checkoutPending ? (
+        {upgradePending ? (
           <><Loader2 className="h-3.5 w-3.5 mr-1.5 animate-spin" />Redirection…</>
         ) : (
           <><Zap className="h-3.5 w-3.5 mr-1.5" />Passer à {target}</>
@@ -266,7 +275,13 @@ function NextActionCard({ metrics, followUpsDue, staleCount }: { metrics: Dashbo
             <p className="text-xs text-muted-foreground mt-0.5">{action.description}</p>
           </div>
           <Link href={action.href} className="shrink-0">
-            <Button size="sm" variant="outline" className={`text-xs ${action.color} border-current/30`}>
+            {/* `border-current/30` ne génère aucune classe exploitable en Tailwind
+                v3 (currentColor n'a pas de canaux RVB sur lesquels appliquer un
+                mix d'opacité) — le bouton gardait silencieusement la bordure grise
+                par défaut au lieu de la teinte de l'action. On réutilise la classe
+                border-X-200 déjà définie par action.bgColor (ex. "bg-orange-50
+                border-orange-200"), cohérente avec le fond de la card. */}
+            <Button size="sm" variant="outline" className={`text-xs ${action.color} ${action.bgColor.split(' ')[1]}`}>
               {action.cta}
               <ArrowRight className="h-3 w-3 ml-1" />
             </Button>
@@ -454,7 +469,9 @@ export default function DashboardPage() {
               Découvrir
             </Button>
           </Link>
-          <Link href="/leads">
+          {/* ?new=1 : ouvre directement le formulaire de création sur /leads —
+              le CTA tient sa promesse au lieu d'exiger un second clic. */}
+          <Link href="/leads?new=1">
             <Button size="sm">
               <Plus className="h-4 w-4 mr-2" />
               Ajouter un lead

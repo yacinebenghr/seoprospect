@@ -233,6 +233,31 @@ export class BillingService {
       throw new BadRequestException('Vous êtes déjà sur ce plan.');
     }
 
+    // Garde anti-double-abonnement : un client déjà abonné qui passe par
+    // Checkout créerait une SECONDE subscription Stripe (double facturation
+    // chaque mois — le webhook mettrait à jour le plan mais n'annulerait pas
+    // l'ancien abonnement). Le changement de plan d'un abonné existant doit
+    // passer par le portail de facturation (prorata géré par Stripe).
+    // Si l'abonnement référencé n'est plus actif côté Stripe (résilié,
+    // webhook manqué), on laisse passer pour ne pas bloquer un réabonnement.
+    if (user.stripeSubscriptionId) {
+      try {
+        const existing = await this.stripeGet<StripeSubscriptionDetail>(
+          `/subscriptions/${encodeURIComponent(user.stripeSubscriptionId)}`,
+        );
+        if (['active', 'trialing', 'past_due', 'unpaid'].includes(existing.status)) {
+          throw new BadRequestException(
+            'Vous avez déjà un abonnement actif. Utilisez « Gérer mon abonnement » pour changer de plan — le prorata est appliqué automatiquement par Stripe.',
+          );
+        }
+      } catch (err) {
+        if (err instanceof BadRequestException) throw err;
+        this.logger.warn(
+          `Could not verify existing subscription ${user.stripeSubscriptionId} before checkout (user ${user.id}) — allowing checkout`,
+        );
+      }
+    }
+
     const priceId = this.priceForPlan(plan);
     const customerId = await this.ensureCustomer(user);
     const frontendUrl = this.config.get('frontendUrl', { infer: true }) ?? 'http://localhost:3000';

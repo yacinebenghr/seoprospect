@@ -12,4 +12,9 @@ export class AdminController {
   getStats() {
     return this.adminService.getStats();
   }
+
+  @Get('users')
+  getUsers() {
+    return this.adminService.getUsers();
+  }
 }

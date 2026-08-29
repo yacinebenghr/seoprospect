@@ -6,6 +6,7 @@ import { zodResolver } from '@hookform/resolvers/zod';
 import { z } from 'zod';
 import { useRouter, useSearchParams } from 'next/navigation';
 import Link from 'next/link';
+import { useQueryClient } from '@tanstack/react-query';
 import api from '@/lib/api';
 import { useAuthStore } from '@/store';
 import { Button } from '@/components/ui/button';
@@ -28,6 +29,7 @@ function LoginForm() {
   const router = useRouter();
   const searchParams = useSearchParams();
   const { setToken, setUser } = useAuthStore();
+  const queryClient = useQueryClient();
   const { toast } = useToast();
   // Posé par l'intercepteur API quand un 401 força la déconnexion.
   const sessionExpired = searchParams.get('expired') === '1';
@@ -44,6 +46,11 @@ function LoginForm() {
         '/auth/login',
         data,
       );
+      // Purge défensive : si un compte précédent s'est déconnecté sur ce même
+      // onglet sans navigation complète (voir Sidebar.handleLogout), son cache
+      // React Query pourrait encore trainer. On repart d'un cache vide avant
+      // de charger les données de CE compte.
+      queryClient.clear();
       setToken(response.data.accessToken);
       setUser(response.data.user);
       router.push('/dashboard');

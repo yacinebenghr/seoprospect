@@ -70,6 +70,31 @@ export function Sidebar({ onClose }: { onClose?: () => void }) {
 
   useEffect(() => {
     if (!notification) return;
+
+    // ── Un lead a répondu — l'événement le plus précieux du produit ──────────
+    if (notification.type === 'lead-replied') {
+      const payload = notification.payload as { id?: string; companyName?: string };
+      const notifKey = `replied-${payload.id}`;
+      if (seenNotifications.current.has(notifKey)) return;
+      seenNotifications.current.add(notifKey);
+
+      toast({
+        title: '🎉 Réponse reçue !',
+        description: payload.companyName
+          ? `${payload.companyName} a répondu à votre email. Contactez-le rapidement.`
+          : 'Un prospect a répondu à votre email. Contactez-le rapidement.',
+      });
+      // Le passage en REPLIED annule aussi les relances planifiées côté backend
+      // → resynchroniser Kanban, listes, fiche lead, relances et dashboard.
+      queryClient.invalidateQueries({ queryKey: ['kanban'] });
+      queryClient.invalidateQueries({ queryKey: ['leads'] });
+      queryClient.invalidateQueries({ queryKey: ['lead'] });
+      queryClient.invalidateQueries({ queryKey: ['followups'] });
+      queryClient.invalidateQueries({ queryKey: ['followups-due'] });
+      queryClient.invalidateQueries({ queryKey: ['dashboard'] });
+      return;
+    }
+
     if (notification.type !== 'audit-update') return;
 
     const payload = notification.payload as { id?: string; status?: string; lead_id?: string };
@@ -85,18 +110,28 @@ export function Sidebar({ onClose }: { onClose?: () => void }) {
       });
       // Invalidate leads + audit queries so the UI refreshes automatically.
       // Un audit terminé fait aussi passer le lead en AUDIT_READY côté backend
-      // → le Kanban et la fiche lead doivent se resynchroniser.
+      // → le Kanban et la fiche lead doivent se resynchroniser. Le dashboard
+      // (« Audits réalisés », leads récents) doit suivre lui aussi.
       queryClient.invalidateQueries({ queryKey: ['leads'] });
       queryClient.invalidateQueries({ queryKey: ['lead-audits'] });
       queryClient.invalidateQueries({ queryKey: ['latest-audit'] });
       queryClient.invalidateQueries({ queryKey: ['kanban'] });
       queryClient.invalidateQueries({ queryKey: ['lead'] });
+      queryClient.invalidateQueries({ queryKey: ['dashboard'] });
+      queryClient.invalidateQueries({ queryKey: ['recent-leads'] });
     } else if (payload.status === 'FAILED') {
       toast({
         title: 'Audit échoué',
         description: 'Un audit n\'a pas pu se terminer. Réessayez depuis la fiche du lead.',
         variant: 'destructive',
       });
+      // Sans invalidation, la liste des leads et la fiche gardent le chip
+      // « Audit en cours » alors que l'audit est FAILED — l'utilisateur ne
+      // voit le bouton « Relancer » qu'après un refresh manuel.
+      queryClient.invalidateQueries({ queryKey: ['leads'] });
+      queryClient.invalidateQueries({ queryKey: ['lead-audits'] });
+      queryClient.invalidateQueries({ queryKey: ['latest-audit'] });
+      queryClient.invalidateQueries({ queryKey: ['lead'] });
     }
   }, [notification, toast, queryClient]);
 
@@ -140,6 +175,15 @@ export function Sidebar({ onClose }: { onClose?: () => void }) {
   }, [pathname, auditBadge]);
 
   const handleLogout = () => {
+    // Le logout est une navigation client-side (router.push, pas de rechargement
+    // complet) : le QueryClient (créé une seule fois dans <Providers>) survit à
+    // la déconnexion. Sans purge, un second compte se connectant sur le même
+    // onglet (poste partagé en agence) verrait pendant jusqu'à 60s (staleTime)
+    // les données en cache du compte précédent — leads, kanban, dashboard, quotas,
+    // panel admin — servies telles quelles avant même le premier refetch. Même
+    // famille de bug que la fuite des canaux realtime non scopés corrigée le
+    // 22/07 (P0-A), mais ici via le cache React Query plutôt que Supabase.
+    queryClient.clear();
     clearAuth();
     router.push('/login');
   };
@@ -235,7 +279,12 @@ export function Sidebar({ onClose }: { onClose?: () => void }) {
                     usage.auditsToday >= usage.auditQuotaDaily * 0.8 ? 'bg-orange-400' :
                     'bg-violet-500'
                   }`}
-                  style={{ width: `${Math.min(100, Math.round((usage.auditsToday / usage.auditQuotaDaily) * 100))}%` }}
+                  style={{
+                    // Garde ÷0 : un quota à 0 (compte suspendu, plan custom) rendrait
+                    // `width: NaN%` (valeur CSS invalide, ignorée par le navigateur) —
+                    // même garde que UsageBar dans settings/page.tsx.
+                    width: `${usage.auditQuotaDaily > 0 ? Math.min(100, Math.round((usage.auditsToday / usage.auditQuotaDaily) * 100)) : 100}%`,
+                  }}
                 />
               </div>
             </div>
@@ -261,7 +310,10 @@ export function Sidebar({ onClose }: { onClose?: () => void }) {
                     usage.emailsToday >= usage.emailQuotaDaily * 0.8 ? 'bg-orange-400' :
                     'bg-blue-500'
                   }`}
-                  style={{ width: `${Math.min(100, Math.round((usage.emailsToday / usage.emailQuotaDaily) * 100))}%` }}
+                  style={{
+                    // Garde ÷0 : même raison que la barre Audits ci-dessus.
+                    width: `${usage.emailQuotaDaily > 0 ? Math.min(100, Math.round((usage.emailsToday / usage.emailQuotaDaily) * 100)) : 100}%`,
+                  }}
                 />
               </div>
             </div>

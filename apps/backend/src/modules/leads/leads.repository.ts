@@ -36,20 +36,9 @@ export class LeadsRepository {
       .getMany();
   }
 
-  async findAllWithFilters(userId: string, options: LeadFilterOptions): Promise<PagedResponse<Lead>> {
-    const page = options.page ?? 1;
-    const limit = options.limit ?? 20;
-    const skip = (page - 1) * limit;
-
-    const qb: SelectQueryBuilder<Lead> = this.repo
-      .createQueryBuilder('lead')
-      .leftJoinAndSelect(
-        'lead.tags',
-        'tag',
-        'tag.userId = :userId',
-        { userId },
-      )
-      .where('lead.userId = :userId', { userId });
+  /** Applique tous les filtres WHERE communs (recherche, statut, niche, tag, staleDays…). */
+  private applyFilters(qb: SelectQueryBuilder<Lead>, userId: string, options: LeadFilterOptions): void {
+    qb.where('lead.userId = :userId', { userId });
 
     if (options.search) {
       qb.andWhere(
@@ -95,13 +84,46 @@ export class LeadsRepository {
         closedStatuses: [PipelineStatusEntity.WON, PipelineStatusEntity.LOST],
       });
     }
+  }
 
-    // Dynamic sort — default to newest first
+  async findAllWithFilters(userId: string, options: LeadFilterOptions): Promise<PagedResponse<Lead>> {
+    const page = options.page ?? 1;
+    const limit = options.limit ?? 20;
+    const skip = (page - 1) * limit;
     const sortColumn = `lead.${options.sortBy ?? 'createdAt'}`;
     const sortDir = options.sortOrder ?? 'DESC';
-    qb.orderBy(sortColumn, sortDir).skip(skip).take(limit);
 
-    const [data, total] = await qb.getManyAndCount();
+    // Étape 1 : pagination des IDs SANS la jointure `tags` (relation OneToMany).
+    // Combiner `leftJoinAndSelect` sur une relation "to-many" avec `.skip()/.take()`
+    // applique LIMIT/OFFSET sur le SQL aplati (une ligne par paire lead×tag), pas
+    // sur les entités distinctes : un lead avec plusieurs tags consomme plusieurs
+    // "places" de la page, ce qui tronque silencieusement le nombre de leads
+    // réellement retournés en dessous de `limit` alors que `total`/`totalPages`
+    // (calculés séparément) restent corrects — des leads "disparaissent" d'une
+    // page sans qu'aucune erreur ne soit levée, y compris dans l'export CSV
+    // complet (même méthode, `limit: 10_000`). On pagine donc d'abord sur les
+    // IDs seuls (pas de risque de duplication de lignes), puis on recharge les
+    // entités complètes + tags pour exactement cet ensemble d'IDs.
+    const idQb: SelectQueryBuilder<Lead> = this.repo.createQueryBuilder('lead').select('lead.id');
+    this.applyFilters(idQb, userId, options);
+    idQb.orderBy(sortColumn, sortDir).skip(skip).take(limit);
+
+    const [idRows, total] = await idQb.getManyAndCount();
+    const ids = idRows.map((l) => l.id);
+
+    if (ids.length === 0) {
+      return { data: [], total, page, limit, totalPages: Math.ceil(total / limit) };
+    }
+
+    // Étape 2 : entités complètes + tags pour cette page exacte, même tri (l'IN
+    // ne préserve pas l'ordre de la clause WHERE — on retrie explicitement).
+    const dataQb = this.repo
+      .createQueryBuilder('lead')
+      .leftJoinAndSelect('lead.tags', 'tag', 'tag.userId = :userId', { userId })
+      .where('lead.id IN (:...ids)', { ids })
+      .orderBy(sortColumn, sortDir);
+
+    const data = await dataQb.getMany();
 
     return {
       data,

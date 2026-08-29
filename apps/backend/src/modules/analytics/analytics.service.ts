@@ -14,6 +14,7 @@ import {
 } from '@/database/entities/enums';
 import { DashboardMetrics, PipelineFunnel } from '@seoprospect/shared';
 import { PipelineStatus } from '@seoprospect/shared';
+import { getDayBoundaries } from '@/common/utils/timezone.util';
 
 export interface DailyUsage {
   auditsToday: number;
@@ -129,10 +130,12 @@ export class AnalyticsService {
   }
 
   async getDailyUsage(userId: string): Promise<DailyUsage> {
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
-    const tomorrow = new Date(today);
-    tomorrow.setDate(tomorrow.getDate() + 1);
+    // Bornes de journée en heure de Paris (voir timezone.util.ts) — DOIT
+    // rester identique au calcul utilisé par les vérifications de quota
+    // (audits.service.ts, messages.service.ts, outreach.service.ts), sinon
+    // le compteur "utilisé aujourd'hui" affiché à l'utilisateur ne
+    // correspondrait plus exactement à ce qui bloque réellement ses actions.
+    const { start: today, end: tomorrow } = getDayBoundaries();
 
     const [auditsToday, emailsToday, user] = await Promise.all([
       this.auditRepo
@@ -353,6 +356,40 @@ export class AnalyticsService {
     ]);
 
     return { totalLeads, reachedSent, reachedReplied, won };
+  }
+
+  /**
+   * Répartition par étape des leads "bloqués" (aucune activité depuis N
+   * jours, encore dans le pipeline actif) — même définition que le filtre
+   * `staleDays` de LeadsRepository (exclut WON/LOST). Avant cet endpoint,
+   * analytics/page.tsx dérivait cette répartition côté client à partir d'un
+   * appel `/leads?staleDays=14&limit=200` : le total affiché en en-tête
+   * (`total` exact, renvoyé par la même requête) restait correct, mais la
+   * répartition par étape ne portait que sur les 200 premières lignes
+   * renvoyées — au-delà de 200 leads bloqués simultanément, la somme des
+   * chips par étape ne correspondait plus au total affiché juste au-dessus,
+   * ce qui a l'air d'un bug de calcul aux yeux de l'utilisateur. Ici,
+   * GROUP BY côté SQL : exact quel que soit le volume, aucune limite.
+   */
+  async getStaleLeadsBreakdown(
+    userId: string,
+    staleDays = 14,
+  ): Promise<{ total: number; byStage: Record<string, number> }> {
+    const rows = await this.leadRepo
+      .createQueryBuilder('l')
+      .select('l.pipeline_status', 'status')
+      .addSelect('COUNT(*)', 'count')
+      .where('l.userId = :userId', { userId })
+      .andWhere(`l.updated_at < NOW() - (:staleDays || ' days')::interval`, { staleDays })
+      .andWhere('l.pipeline_status NOT IN (:...closedStatuses)', {
+        closedStatuses: [PipelineStatusEntity.WON, PipelineStatusEntity.LOST],
+      })
+      .groupBy('l.pipeline_status')
+      .getRawMany<{ status: string; count: string }>();
+
+    const byStage = Object.fromEntries(rows.map((r) => [r.status, parseInt(r.count, 10)]));
+    const total = rows.reduce((sum, r) => sum + parseInt(r.count, 10), 0);
+    return { total, byStage };
   }
 
   async getPipelineFunnel(userId: string): Promise<PipelineFunnel> {

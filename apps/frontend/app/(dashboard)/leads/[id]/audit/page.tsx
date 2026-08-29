@@ -210,7 +210,7 @@ function ShareControls({ auditId, leadId, hasShareToken }: { auditId: string; le
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
-            <AlertDialogCancel>Garder le lien</AlertDialogCancel>
+            <AlertDialogCancel disabled={revoking}>Garder le lien</AlertDialogCancel>
             <AlertDialogAction
               className="bg-red-600 hover:bg-red-700"
               onClick={() => revoke()}

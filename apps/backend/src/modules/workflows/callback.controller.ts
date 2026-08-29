@@ -3,10 +3,12 @@ import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { WebhookSecretGuard } from '@/common/guards/webhook-secret.guard';
 import { Audit } from '@/database/entities/audit.entity';
+import { Lead } from '@/database/entities/lead.entity';
 import { Message } from '@/database/entities/message.entity';
 import { OutreachEmail } from '@/database/entities/outreach-email.entity';
 import { AuditStatusEntity, DeliveryStatus, MessageStatusEntity, PipelineStatusEntity, ToneEntity } from '@/database/entities/enums';
 import { PipelineService } from '@/modules/pipeline/pipeline.service';
+import { RealtimeBroadcastService } from '@/modules/pipeline/realtime-broadcast.service';
 import { TriggeredByEntity } from '@/database/entities/enums';
 import { AuditCallbackDto, EmailSentCallbackDto, MessageCallbackDto } from './dto/callback.dto';
 import { AuditIssue, QuickWin } from '@seoprospect/shared';
@@ -18,9 +20,11 @@ export class CallbackController {
 
   constructor(
     @InjectRepository(Audit) private readonly auditRepo: Repository<Audit>,
+    @InjectRepository(Lead) private readonly leadRepo: Repository<Lead>,
     @InjectRepository(Message) private readonly messageRepo: Repository<Message>,
     @InjectRepository(OutreachEmail) private readonly outreachRepo: Repository<OutreachEmail>,
     private readonly pipelineService: PipelineService,
+    private readonly realtime: RealtimeBroadcastService,
   ) {}
 
   @Post('audit')
@@ -68,6 +72,18 @@ export class CallbackController {
     }
 
     await this.auditRepo.save(audit);
+
+    // Canal scopé par utilisateur (jamais de canal global : fuite trans-tenant).
+    const lead = await this.leadRepo.findOne({ where: { id: dto.leadId } });
+    if (lead) {
+      void this.realtime.broadcast(`user:${lead.userId}:audit-updates`, 'update', {
+        id: audit.id,
+        status: audit.status,
+        lead_id: dto.leadId,
+      });
+    }
+    void this.realtime.broadcast(`audits:${dto.leadId}`, 'update', { leadId: dto.leadId });
+
     return { ok: true };
   }
 

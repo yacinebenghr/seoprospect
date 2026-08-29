@@ -12,12 +12,13 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Badge } from '@/components/ui/badge';
+import { Skeleton } from '@/components/ui/skeleton';
 import { useToast } from '@/components/ui/use-toast';
 import { Separator } from '@/components/ui/separator';
 import { Check, Zap, TrendingUp, Building2, User, Lock, Eye, EyeOff, ExternalLink, ArrowUpCircle, Server, Loader2, Trash2, AlertCircle, CreditCard, Settings2 } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { Suspense, useEffect, useState } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
-import { useBilling } from '@/hooks/useBilling';
+import { useBilling, PLAN_ORDER } from '@/hooks/useBilling';
 import {
   Dialog,
   DialogContent,
@@ -134,7 +135,7 @@ function UsageBar({ label, used, quota, color }: { label: string; used: number; 
   );
 }
 
-export default function SettingsPage() {
+function SettingsContent() {
   const { user, setUser } = useAuthStore();
   const { toast } = useToast();
   const queryClient = useQueryClient();
@@ -181,7 +182,7 @@ export default function SettingsPage() {
     onStripeUnavailable: () => setStripeUnavailable(true),
   });
 
-  const { data: me } = useQuery({
+  const { data: me, isLoading: meLoading } = useQuery({
     queryKey: ['me'],
     queryFn: async () => {
       const { data } = await api.get('/auth/me');
@@ -189,7 +190,7 @@ export default function SettingsPage() {
     },
   });
 
-  const { data: smtpConfig } = useQuery({
+  const { data: smtpConfig, isLoading: smtpConfigLoading } = useQuery({
     queryKey: ['smtp-config'],
     queryFn: async (): Promise<SmtpConfig> => {
       const { data } = await api.get('/auth/smtp').catch(() => ({ data: { smtpHost: null, smtpPort: null, smtpUser: null, smtpFrom: null } }));
@@ -200,7 +201,7 @@ export default function SettingsPage() {
   const {
     register: registerSmtp,
     handleSubmit: handleSmtpSubmit,
-    formState: { errors: smtpErrors, isSubmitting: smtpSubmitting },
+    formState: { errors: smtpErrors, isSubmitting: smtpSubmitting, isDirty: smtpDirty },
   } = useForm<SmtpForm>({
     resolver: zodResolver(smtpSchema),
     values: {
@@ -247,7 +248,7 @@ export default function SettingsPage() {
     onError: () => toast({ title: 'Erreur', description: 'Impossible de désactiver le SMTP', variant: 'destructive' }),
   });
 
-  const { data: usage } = useQuery({
+  const { data: usage, isLoading: usageLoading, isError: usageError } = useQuery({
     queryKey: ['daily-usage'],
     queryFn: async (): Promise<DailyUsage> => {
       const { data } = await api.get('/analytics/usage');
@@ -349,16 +350,27 @@ export default function SettingsPage() {
           <CardDescription>Informations de votre compte</CardDescription>
         </CardHeader>
         <CardContent>
+          {meLoading ? (
+            // Sans ce skeleton, le formulaire s'affiche VIDE puis se remplit
+            // d'un coup — l'utilisateur pouvait même soumettre pendant ce laps.
+            <div className="space-y-4">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <Skeleton className="h-10" />
+                <Skeleton className="h-10" />
+              </div>
+              <Skeleton className="h-8 w-28" />
+            </div>
+          ) : (
           <form onSubmit={handleSubmit((d) => updateProfile(d))} className="space-y-4">
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <div className="space-y-2">
                 <Label htmlFor="fullName">Nom complet</Label>
-                <Input id="fullName" {...register('fullName')} />
+                <Input id="fullName" autoComplete="name" {...register('fullName')} />
                 {errors.fullName && <p className="text-sm text-destructive">{errors.fullName.message}</p>}
               </div>
               <div className="space-y-2">
                 <Label htmlFor="email">Email</Label>
-                <Input id="email" type="email" {...register('email')} />
+                <Input id="email" type="email" autoComplete="email" {...register('email')} />
                 {errors.email && <p className="text-sm text-destructive">{errors.email.message}</p>}
               </div>
             </div>
@@ -367,6 +379,7 @@ export default function SettingsPage() {
               {profilePending ? 'Sauvegarde…' : 'Sauvegarder'}
             </Button>
           </form>
+          )}
         </CardContent>
       </Card>
 
@@ -384,6 +397,7 @@ export default function SettingsPage() {
                 <Input
                   id="currentPassword"
                   type={showCurrent ? 'text' : 'password'}
+                  autoComplete="current-password"
                   {...registerPwd('currentPassword')}
                   className="pr-10"
                 />
@@ -391,6 +405,8 @@ export default function SettingsPage() {
                   type="button"
                   className="absolute right-3 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
                   onClick={() => setShowCurrent((v) => !v)}
+                  aria-label={showCurrent ? 'Masquer le mot de passe' : 'Afficher le mot de passe'}
+                  aria-pressed={showCurrent}
                   tabIndex={-1}
                 >
                   {showCurrent ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
@@ -405,6 +421,7 @@ export default function SettingsPage() {
                   <Input
                     id="newPassword"
                     type={showNew ? 'text' : 'password'}
+                    autoComplete="new-password"
                     {...registerPwd('newPassword')}
                     className="pr-10"
                   />
@@ -412,6 +429,8 @@ export default function SettingsPage() {
                     type="button"
                     className="absolute right-3 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
                     onClick={() => setShowNew((v) => !v)}
+                    aria-label={showNew ? 'Masquer le nouveau mot de passe' : 'Afficher le nouveau mot de passe'}
+                    aria-pressed={showNew}
                     tabIndex={-1}
                   >
                     {showNew ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
@@ -425,6 +444,7 @@ export default function SettingsPage() {
                   <Input
                     id="confirmPassword"
                     type={showConfirm ? 'text' : 'password'}
+                    autoComplete="new-password"
                     {...registerPwd('confirmPassword')}
                     className="pr-10"
                   />
@@ -432,6 +452,8 @@ export default function SettingsPage() {
                     type="button"
                     className="absolute right-3 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
                     onClick={() => setShowConfirm((v) => !v)}
+                    aria-label={showConfirm ? 'Masquer la confirmation du mot de passe' : 'Afficher la confirmation du mot de passe'}
+                    aria-pressed={showConfirm}
                     tabIndex={-1}
                   >
                     {showConfirm ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
@@ -509,6 +531,28 @@ export default function SettingsPage() {
           )}
         </CardHeader>
         <CardContent className="space-y-5">
+          {usageLoading ? (
+            <>
+              <Skeleton className="h-9" />
+              <Skeleton className="h-9" />
+            </>
+          ) : usageError ? (
+            // Ne jamais afficher « 0 / 10 » quand la consommation est inconnue :
+            // l'utilisateur croirait son quota intact alors qu'il est peut-être épuisé.
+            <div className="flex items-center gap-3 p-3 bg-gray-50 border rounded-lg text-sm text-muted-foreground">
+              <AlertCircle className="h-4 w-4 shrink-0" />
+              <span className="flex-1">Consommation indisponible pour le moment.</span>
+              <Button
+                variant="outline"
+                size="sm"
+                className="h-7 text-xs shrink-0"
+                onClick={() => queryClient.invalidateQueries({ queryKey: ['daily-usage'] })}
+              >
+                Réessayer
+              </Button>
+            </div>
+          ) : (
+            <>
           <UsageBar
             label="Audits SEO"
             used={usage?.auditsToday ?? 0}
@@ -571,6 +615,8 @@ export default function SettingsPage() {
             }
             return null;
           })()}
+            </>
+          )}
         </CardContent>
       </Card>
 
@@ -602,6 +648,25 @@ export default function SettingsPage() {
           </div>
         </CardHeader>
         <CardContent>
+          {smtpConfigLoading ? (
+            // Même garde que la card Profil ci-dessus : sans skeleton, ce formulaire
+            // s'affiche vide (hôte/port/utilisateur) puis se remplit d'un coup dès que
+            // GET /auth/smtp répond — un utilisateur avec un SMTP déjà configuré verrait
+            // brièvement des champs vides et pourrait croire sa config perdue, ou pire,
+            // soumettre un formulaire vide pendant ce court laps.
+            <div className="space-y-4">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <Skeleton className="h-10" />
+                <Skeleton className="h-10" />
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <Skeleton className="h-10" />
+                <Skeleton className="h-10" />
+              </div>
+              <Skeleton className="h-10" />
+              <Skeleton className="h-8 w-40" />
+            </div>
+          ) : (
           <form onSubmit={handleSmtpSubmit((d) => saveSmtp(d))} className="space-y-4">
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <div className="space-y-2">
@@ -627,6 +692,7 @@ export default function SettingsPage() {
                   <Input
                     id="smtpPass"
                     type={showSmtpPass ? 'text' : 'password'}
+                    autoComplete="off"
                     placeholder={smtpConfig?.smtpHost ? 'Laissez vide pour conserver le mot de passe actuel' : 'Mot de passe SMTP…'}
                     {...registerSmtp('smtpPass')}
                     className="pr-10"
@@ -635,6 +701,8 @@ export default function SettingsPage() {
                     type="button"
                     className="absolute right-3 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
                     onClick={() => setShowSmtpPass((v) => !v)}
+                    aria-label={showSmtpPass ? 'Masquer le mot de passe SMTP' : 'Afficher le mot de passe SMTP'}
+                    aria-pressed={showSmtpPass}
                     tabIndex={-1}
                   >
                     {showSmtpPass ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
@@ -658,7 +726,8 @@ export default function SettingsPage() {
                   type="button"
                   variant="outline"
                   size="sm"
-                  disabled={testingSmtp}
+                  disabled={testingSmtp || smtpDirty}
+                  title={smtpDirty ? 'Sauvegardez vos modifications avant de tester — le test vérifie la configuration enregistrée, pas ce qui est saisi dans le formulaire.' : undefined}
                   onClick={async () => {
                     setTestingSmtp(true);
                     try {
@@ -678,9 +747,14 @@ export default function SettingsPage() {
                   Tester la connexion
                 </Button>
               )}
-              <p className="text-xs text-muted-foreground">Port recommandé : 587 (TLS) ou 465 (SSL)</p>
+              <p className="text-xs text-muted-foreground">
+                {smtpConfig?.smtpHost && smtpDirty
+                  ? 'Sauvegardez vos modifications pour pouvoir tester la nouvelle configuration.'
+                  : 'Port recommandé : 587 (TLS) ou 465 (SSL)'}
+              </p>
             </div>
           </form>
+          )}
         </CardContent>
       </Card>
 
@@ -727,8 +801,15 @@ export default function SettingsPage() {
                       variant={plan.id === 'FREE' ? 'outline' : 'default'}
                       onClick={() => setUpgradeTarget(plan)}
                     >
-                      {plan.id === 'FREE' ? 'Downgrade' : (
+                      {plan.id === 'FREE' ? (
+                        'Downgrade'
+                      ) : PLAN_ORDER.indexOf(plan.id as typeof PLAN_ORDER[number]) >
+                        PLAN_ORDER.indexOf(currentPlan as typeof PLAN_ORDER[number]) ? (
                         <><ArrowUpCircle className="h-3 w-3 mr-1" />Upgrader</>
+                      ) : (
+                        // Plan payant inférieur au plan courant : ce n'est pas
+                        // un upgrade, ne pas le vendre comme tel.
+                        'Choisir ce plan'
                       )}
                     </Button>
                   )}
@@ -773,11 +854,21 @@ export default function SettingsPage() {
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2">
               <ArrowUpCircle className="h-5 w-5 text-violet-600" />
-              {upgradeTarget?.id === 'FREE' ? 'Passer au plan Free' : `Upgrader vers ${upgradeTarget?.name}`}
+              {upgradeTarget?.id === 'FREE'
+                ? 'Passer au plan Free'
+                : upgradeTarget &&
+                  PLAN_ORDER.indexOf(upgradeTarget.id as typeof PLAN_ORDER[number]) <
+                    PLAN_ORDER.indexOf(currentPlan as typeof PLAN_ORDER[number])
+                ? `Passer au plan ${upgradeTarget.name}`
+                : `Upgrader vers ${upgradeTarget?.name}`}
             </DialogTitle>
             <DialogDescription>
               {upgradeTarget?.id === 'FREE'
                 ? 'Vous souhaitez revenir au plan gratuit. Vos données seront conservées.'
+                : upgradeTarget &&
+                  PLAN_ORDER.indexOf(upgradeTarget.id as typeof PLAN_ORDER[number]) <
+                    PLAN_ORDER.indexOf(currentPlan as typeof PLAN_ORDER[number])
+                ? `Passez au plan ${upgradeTarget.name} à ${upgradeTarget.price}/mois. Vos données seront conservées, seuls vos quotas journaliers changent.`
                 : `Passez au plan ${upgradeTarget?.name} à ${upgradeTarget?.price}/mois pour débloquer plus de capacités.`}
             </DialogDescription>
           </DialogHeader>
@@ -836,6 +927,31 @@ export default function SettingsPage() {
                   Réponse sous 24h ouvrées · Activation immédiate après paiement
                 </p>
               </div>
+            ) : currentPlan !== 'FREE' ? (
+              /* Abonné existant : le changement de plan passe par le portail
+                 Stripe (prorata automatique). Un nouveau Checkout créerait un
+                 SECOND abonnement — double facturation (guard aussi côté backend). */
+              <div className="flex flex-col gap-2">
+                <p className="text-sm text-muted-foreground">
+                  Vous avez déjà un abonnement {currentPlan}. Le changement de plan
+                  s'effectue depuis le portail de facturation — Stripe applique
+                  automatiquement le prorata, sans double facturation.
+                </p>
+                <Button
+                  className="w-full"
+                  disabled={portalPending}
+                  onClick={() => openPortal()}
+                >
+                  {portalPending ? <Loader2 className="h-4 w-4 mr-2 animate-spin" /> : <Settings2 className="h-4 w-4 mr-2" />}
+                  Changer de plan via le portail
+                </Button>
+                <Button variant="outline" size="sm" className="w-full" onClick={() => setUpgradeTarget(null)}>
+                  Annuler
+                </Button>
+                <p className="text-[11px] text-muted-foreground text-center">
+                  Paiement sécurisé via Stripe · Prorata appliqué automatiquement
+                </p>
+              </div>
             ) : (
               /* Chemin principal : Stripe Checkout */
               <div className="flex flex-col gap-2">
@@ -859,5 +975,16 @@ export default function SettingsPage() {
         </DialogContent>
       </Dialog>
     </div>
+  );
+}
+
+// useSearchParams (retour de Stripe Checkout `?upgrade=…`) exige une frontière
+// Suspense au build (prerender statique) — même pattern que /login et /signup.
+// Sans elle, `next build` échoue avec missing-suspense-with-csr-bailout.
+export default function SettingsPage() {
+  return (
+    <Suspense fallback={null}>
+      <SettingsContent />
+    </Suspense>
   );
 }

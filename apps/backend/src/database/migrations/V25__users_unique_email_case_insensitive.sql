@@ -1,0 +1,26 @@
+-- La colonne `email` a déjà une contrainte UNIQUE (sensible à la casse) posée
+-- par TypeORM (@Column({ unique: true })). Or AuthService normalise déjà tous
+-- les emails en entrée (trim + lowercase, voir dto/auth.dto.ts::normalizeEmail)
+-- et vérifie l'unicité de façon insensible à la casse AVANT insertion
+-- (findByEmailInsensitive, LOWER(email) = LOWER(:email)) — mais ce check
+-- applicatif est un SELECT suivi d'une décision, pas une opération atomique.
+-- Deux inscriptions concurrentes avec la même adresse dans une casse
+-- différente ("Yacine@Gmail.com" vs "yacine@gmail.com", même si les deux DTOs
+-- la normalisent en minuscules avant de l'utiliser — le risque ne porte donc
+-- plus que sur d'éventuelles lignes historiques créées avant la normalisation
+-- des DTOs) pourraient toutes les deux lire "email disponible" avant qu'aucune
+-- n'ait committé son INSERT — même famille de bug que V22/V24, ici sur
+-- l'inscription plutôt que l'envoi d'email. La contrainte UNIQUE existante sur
+-- `email` ne protège pas contre ce cas puisqu'elle est sensible à la casse.
+-- Cet index est le dernier rempart ; l'application continue de vérifier en
+-- amont pour donner un message d'erreur explicite avant de tenter l'insertion.
+--
+-- ATTENTION avant d'appliquer en prod : si des comptes historiques existent
+-- déjà avec la même adresse dans des casses différentes (créés avant que les
+-- DTOs ne normalisent l'email), la création de cet index échouera proprement
+-- (pas de perte de données) plutôt que de supprimer un compte au hasard.
+-- Vérifier au préalable avec :
+--   SELECT LOWER(email) FROM users GROUP BY LOWER(email) HAVING COUNT(*) > 1;
+-- et fusionner/renommer manuellement les doublons trouvés avant de relancer
+-- cette migration.
+CREATE UNIQUE INDEX idx_users_unique_email_lower ON users (LOWER(email));

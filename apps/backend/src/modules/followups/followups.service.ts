@@ -1,6 +1,6 @@
 import { BadRequestException, Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { LessThanOrEqual, Repository } from 'typeorm';
+import { LessThanOrEqual, QueryFailedError, Repository } from 'typeorm';
 import { FollowUp } from '@/database/entities/follow-up.entity';
 import { WorkflowQueue } from '@/database/entities/workflow-queue.entity';
 import { OutreachEmail } from '@/database/entities/outreach-email.entity';
@@ -14,6 +14,7 @@ import {
 } from '@/database/entities/enums';
 import { PipelineService } from '@/modules/pipeline/pipeline.service';
 import { TriggeredByEntity } from '@/database/entities/enums';
+import { getDayBoundaries } from '@/common/utils/timezone.util';
 
 const TERMINAL_STATUSES: PipelineStatusEntity[] = [
   PipelineStatusEntity.REPLIED,
@@ -123,7 +124,26 @@ export class FollowupsService {
       },
       status: QueueStatus.PENDING,
     });
-    await this.queueRepo.save(queueItem);
+    try {
+      await this.queueRepo.save(queueItem);
+    } catch (err: unknown) {
+      // Dernier rempart contre un double-enqueue concurrent (cf.
+      // idx_workflow_queue_unique_live_followup, migration V24) : le check
+      // hasLiveQueueJob() ci-dessus (SELECT puis décision) n'est pas atomique —
+      // deux appels concurrents pour la même relance (double-clic "Envoyer",
+      // ou le cron qui tombe pile au moment d'un envoi manuel) peuvent tous
+      // les deux le franchir avant qu'aucun n'ait committé son INSERT. Si la
+      // contrainte DB rejette CE job, c'est qu'un autre est déjà en vol pour
+      // la même relance — exactement l'état qu'on voulait obtenir, donc pas
+      // une erreur à remonter : on l'ignore comme le hasLiveQueueJob() ci-dessus.
+      if (err instanceof QueryFailedError && (err.driverError as { code?: string })?.code === '23505') {
+        this.logger.warn(
+          `Concurrent enqueue race detected for follow-up ${followUpId} — another job is already live, skipping.`,
+        );
+        return;
+      }
+      throw err;
+    }
 
     const statusMap: Record<FollowUpType, PipelineStatusEntity> = {
       [FollowUpType.FOLLOWUP_1]: PipelineStatusEntity.FOLLOWUP_1,
@@ -223,13 +243,13 @@ export class FollowupsService {
     }
 
     // Quota email : l'envoi manuel consomme un vrai email — même règle que
-    // l'email initial (les relances automatiques planifiées ne sont pas re-bloquées).
+    // l'email initial ET que les relances automatiques planifiées (voir
+    // direct-processor.service.ts::processFollowUp, qui applique désormais
+    // la même vérification côté worker).
     const user = await this.userRepo.findOne({ where: { id: userId } });
     if (user) {
-      const today = new Date();
-      today.setHours(0, 0, 0, 0);
-      const tomorrow = new Date(today);
-      tomorrow.setDate(tomorrow.getDate() + 1);
+      // Bornes de journée en heure de Paris — voir timezone.util.ts.
+      const { start: today, end: tomorrow } = getDayBoundaries();
 
       const emailsToday = await this.outreachRepo
         .createQueryBuilder('o')

@@ -5,7 +5,7 @@ import {
 } from '@nestjs/common';
 import { randomBytes } from 'crypto';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository } from 'typeorm';
+import { QueryFailedError, Repository } from 'typeorm';
 import { ConfigService } from '@nestjs/config';
 import { Audit } from '@/database/entities/audit.entity';
 import { WorkflowQueue } from '@/database/entities/workflow-queue.entity';
@@ -14,6 +14,7 @@ import { AuditStatusEntity, QueueStatus, WorkflowType } from '@/database/entitie
 import { LeadsRepository } from '@/modules/leads/leads.repository';
 import { AppConfig } from '@/config/configuration';
 import { AuditIssue, QuickWin } from '@seoprospect/shared';
+import { getDayBoundaries } from '@/common/utils/timezone.util';
 
 /**
  * Forme exacte de la réponse du rapport public partagé (`GET /audits/public/:token`).
@@ -47,48 +48,78 @@ export class AuditsService {
       throw new NotFoundException('Lead introuvable.');
     }
 
-    // Enforce daily audit quota
     const user = await this.userRepo.findOne({ where: { id: userId } });
-    if (user) {
-      const today = new Date();
-      today.setHours(0, 0, 0, 0);
-      const tomorrow = new Date(today);
-      tomorrow.setDate(tomorrow.getDate() + 1);
 
-      const auditsToday = await this.auditRepo
-        .createQueryBuilder('a')
-        .innerJoin('a.lead', 'l')
-        .where('l.userId = :userId', { userId })
-        .andWhere('a.createdAt >= :today', { today })
-        .andWhere('a.createdAt < :tomorrow', { tomorrow })
-        .getCount();
+    // Le comptage du quota + la création de la ligne PENDING sont sérialisés
+    // par utilisateur via un verrou advisory Postgres (portée transaction,
+    // relâché automatiquement au commit/rollback) — sans lui, N requêtes
+    // concurrentes visant N leads DIFFÉRENTS (contrairement au check pending/
+    // in-progress ci-dessous, qui protège UN lead donné et est déjà couvert
+    // par idx_audits_unique_active_per_lead, V26) lisent toutes le même
+    // compteur "avant" avant qu'aucune n'ait committé son INSERT, et peuvent
+    // donc TOUTES dépasser le quota journalier (aucune contrainte d'unicité
+    // ne peut aider ici : il n'y a pas de clé naturelle à contraindre sur "un
+    // compte de lignes par jour"). Sûr à faire ici (contrairement à l'envoi
+    // d'email) car l'appel PageSpeed/Claude, lent, a lieu de façon asynchrone
+    // dans le worker séparé — jamais pendant que ce verrou est tenu.
+    const audit = await this.auditRepo.manager.transaction(async (manager) => {
+      await manager.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`${userId}:audit-quota`]);
 
-      if (auditsToday >= user.auditQuotaDaily) {
-        throw new BadRequestException(
-          `Quota journalier d'audits atteint (${user.auditQuotaDaily}/jour). Passez à un plan supérieur pour lancer davantage d'audits.`,
-        );
+      if (user) {
+        // Bornes de journée en heure de Paris — voir timezone.util.ts.
+        const { start: today, end: tomorrow } = getDayBoundaries();
+
+        const auditsToday = await manager
+          .createQueryBuilder(Audit, 'a')
+          .innerJoin('a.lead', 'l')
+          .where('l.userId = :userId', { userId })
+          .andWhere('a.createdAt >= :today', { today })
+          .andWhere('a.createdAt < :tomorrow', { tomorrow })
+          .getCount();
+
+        if (auditsToday >= user.auditQuotaDaily) {
+          throw new BadRequestException(
+            `Quota journalier d'audits atteint (${user.auditQuotaDaily}/jour). Passez à un plan supérieur pour lancer davantage d'audits.`,
+          );
+        }
       }
-    }
 
-    const pending = await this.auditRepo.findOne({
-      where: { leadId, status: AuditStatusEntity.PENDING },
-    });
-    if (pending) {
-      throw new BadRequestException('Un audit est déjà en attente pour ce lead.');
-    }
+      const pending = await manager.findOne(Audit, {
+        where: { leadId, status: AuditStatusEntity.PENDING },
+      });
+      if (pending) {
+        throw new BadRequestException('Un audit est déjà en attente pour ce lead.');
+      }
 
-    const inProgress = await this.auditRepo.findOne({
-      where: { leadId, status: AuditStatusEntity.IN_PROGRESS },
-    });
-    if (inProgress) {
-      throw new BadRequestException('Un audit est déjà en cours pour ce lead.');
-    }
+      const inProgress = await manager.findOne(Audit, {
+        where: { leadId, status: AuditStatusEntity.IN_PROGRESS },
+      });
+      if (inProgress) {
+        throw new BadRequestException('Un audit est déjà en cours pour ce lead.');
+      }
 
-    const audit = this.auditRepo.create({
-      leadId,
-      status: AuditStatusEntity.PENDING,
+      const newAudit = manager.create(Audit, {
+        leadId,
+        status: AuditStatusEntity.PENDING,
+      });
+      try {
+        await manager.save(newAudit);
+      } catch (err) {
+        // Dernier rempart DB (idx_audits_unique_active_per_lead, migration V26) :
+        // les deux checks ci-dessus (SELECT puis décision, pas atomiques) peuvent
+        // tous deux être franchis par deux requêtes concurrentes (double-clic sur
+        // "Lancer l'audit", retry réseau) avant qu'aucune n'ait committé son
+        // INSERT — sans cette contrainte, un deuxième audit PENDING/IN_PROGRESS
+        // serait créé pour le même lead, déclenchant un second appel PageSpeed
+        // payant en double. On traduit la violation 23505 en message FR au lieu
+        // du générique "doublon détecté" du filtre d'exceptions global.
+        if (err instanceof QueryFailedError && (err.driverError as { code?: string })?.code === '23505') {
+          throw new BadRequestException('Un audit est déjà en attente ou en cours pour ce lead.');
+        }
+        throw err;
+      }
+      return newAudit;
     });
-    await this.auditRepo.save(audit);
 
     const queueItem = this.queueRepo.create({
       workflowType: WorkflowType.AUDIT,

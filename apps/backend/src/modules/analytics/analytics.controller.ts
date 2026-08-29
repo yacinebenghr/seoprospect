@@ -37,4 +37,9 @@ export class AnalyticsController {
   getConversion(@CurrentUser() user: JwtUser) {
     return this.analyticsService.getConversionRates(user.userId);
   }
+
+  @Get('stale-breakdown')
+  getStaleBreakdown(@CurrentUser() user: JwtUser) {
+    return this.analyticsService.getStaleLeadsBreakdown(user.userId);
+  }
 }

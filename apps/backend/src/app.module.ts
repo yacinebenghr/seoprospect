@@ -1,3 +1,4 @@
+import { join } from 'path';
 import { Module } from '@nestjs/common';
 import { APP_GUARD } from '@nestjs/core';
 import { ConfigModule, ConfigService } from '@nestjs/config';
@@ -37,6 +38,10 @@ import { BillingModule } from './modules/billing/billing.module';
   imports: [
     ConfigModule.forRoot({
       isGlobal: true,
+      // `nest start` runs with cwd = apps/backend, but the monorepo's single
+      // .env lives at the repo root — without this, dotenv silently loads
+      // nothing (or a stale local copy) and every key here appears unset.
+      envFilePath: join(process.cwd(), '..', '..', '.env'),
       load: [configuration],
     }),
     TypeOrmModule.forRootAsync({

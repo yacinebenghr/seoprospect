@@ -154,7 +154,25 @@ function clearSession() {
 }
 
 function ScoreRing({ score }: { score: number | null }) {
-  if (score === null) return <div className="w-14 h-14 rounded-full bg-gray-100 animate-pulse shrink-0" />;
+  // `score === null` ici ne veut jamais dire "en cours de chargement" — ces
+  // cartes ne s'affichent qu'une fois la recherche terminée (le skeleton
+  // animate-pulse est un tableau de Card séparé, affiché seulement pendant
+  // `discovering`/`scanning`). Un score null signifie que le domaine était
+  // injoignable ou que PageSpeed a échoué (voir `enrichWithPageSpeed`, backend).
+  // Réutiliser une animation de chargement ici donnait l'impression d'un score
+  // qui n'arrivait jamais, même des heures après le scan — trompeur, on affiche
+  // désormais un état "non disponible" explicite et statique.
+  if (score === null) {
+    return (
+      <div
+        className="w-14 h-14 rounded-full bg-gray-100 flex flex-col items-center justify-center shrink-0"
+        title="Score SEO non disponible — domaine injoignable ou analyse échouée"
+      >
+        <span className="text-base font-bold text-gray-400 leading-none">—</span>
+        <span className="text-[9px] text-gray-400 leading-none mt-0.5">N/A</span>
+      </div>
+    );
+  }
   const color = score < 50 ? 'text-red-500' : score < 70 ? 'text-yellow-500' : 'text-green-500';
   const bg = score < 50 ? 'bg-red-50' : score < 70 ? 'bg-yellow-50' : 'bg-green-50';
   return (

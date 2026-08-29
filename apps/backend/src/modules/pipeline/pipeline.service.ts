@@ -10,6 +10,7 @@ import {
   TriggeredByEntity,
 } from '@/database/entities/enums';
 import { KanbanBoard } from '@seoprospect/shared';
+import { RealtimeBroadcastService } from './realtime-broadcast.service';
 
 const STATUS_ORDER: PipelineStatusEntity[] = [
   PipelineStatusEntity.NEW,
@@ -46,6 +47,7 @@ export class PipelineService {
     @InjectRepository(Lead) private readonly leadRepo: Repository<Lead>,
     @InjectRepository(PipelineEvent) private readonly eventRepo: Repository<PipelineEvent>,
     @InjectRepository(FollowUp) private readonly followUpRepo: Repository<FollowUp>,
+    private readonly realtime: RealtimeBroadcastService,
   ) {}
 
   async updateStatus(
@@ -93,6 +95,24 @@ export class PipelineService {
 
     lead.pipelineStatus = newStatus;
     await this.leadRepo.save(lead);
+
+    // Fire-and-forget: don't make the caller (a background worker, or a user's
+    // Kanban drag) wait on the Supabase round-trip.
+    // (Audit DONE/FAILED broadcasts happen where the Audit entity itself is
+    // loaded — direct-processor/workflows.scheduler/callback.controller —
+    // since the Sidebar's audit-update handler needs the audit id + status,
+    // neither of which is available here.)
+    // Canal scopé par utilisateur : un canal global (« lead-replied ») serait
+    // écoutable par n'importe quel client connaissant l'URL Supabase + la clé
+    // anon → fuite trans-tenant (noms d'entreprises d'autres comptes).
+    if (newStatus === PipelineStatusEntity.REPLIED) {
+      void this.realtime.broadcast(`user:${lead.userId}:lead-replied`, 'update', {
+        id: lead.id,
+        companyName: lead.companyName,
+        website: lead.website,
+        pipelineStatus: newStatus,
+      });
+    }
 
     const event = this.eventRepo.create({
       leadId,
@@ -146,11 +166,28 @@ export class PipelineService {
     return this.applyStatusChange(lead, newStatus, TriggeredByEntity.USER, notes);
   }
 
+  // Le Kanban n'a jamais eu de borne : chaque ouverture de page chargeait TOUS
+  // les leads de l'utilisateur, y compris les WON/LOST clos depuis des mois —
+  // un compte actif depuis longtemps voit ce nombre grossir indéfiniment alors
+  // que les colonnes réellement utiles (NEW → PROPOSAL_SENT) restent petites.
+  // Signalé comme dette de perf non résolue sur de nombreuses sessions.
+  // Bornée aux 1000 leads les plus récemment modifiés (déjà l'ordre de tri
+  // existant) : les colonnes actives restent complètes en pratique (un lead
+  // touché récemment remonte toujours en tête), et le cas tronqué est rendu
+  // visible plutôt que silencieux — même principe que le badge "200 plus
+  // récents" du tableau utilisateurs du Panel Admin.
+  private static readonly KANBAN_LEAD_LIMIT = 1000;
+
   async getKanban(userId: string): Promise<KanbanBoard> {
-    const leads = await this.leadRepo.find({
-      where: { userId },
-      order: { updatedAt: 'DESC' },
-    });
+    const [leads, totalLeadsCount] = await Promise.all([
+      this.leadRepo.find({
+        where: { userId },
+        order: { updatedAt: 'DESC' },
+        take: PipelineService.KANBAN_LEAD_LIMIT,
+      }),
+      this.leadRepo.count({ where: { userId } }),
+    ]);
+    const truncated = totalLeadsCount > leads.length;
 
     const columns = STATUS_ORDER.map((status) => ({
       status: status as unknown as import('@seoprospect/shared').PipelineStatus,
@@ -177,7 +214,7 @@ export class PipelineService {
         })),
     }));
 
-    return { columns };
+    return { columns, truncated, totalLeadsCount };
   }
 
   async getTimeline(userId: string, leadId: string): Promise<PipelineEvent[]> {

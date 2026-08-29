@@ -317,7 +317,18 @@ export function KanbanBoard({ board }: KanbanBoardProps) {
 
     // Only update if moving to a different column
     if (overColumn.status !== activeColumn?.status) {
-      updateStatus({ leadId: active.id as string, status: overColumn.status });
+      if (overColumn.status === PipelineStatus.LOST) {
+        // Marquer perdu annule automatiquement les relances planifiées du lead —
+        // le bouton d'action rapide "Perdu" demande confirmation avant ça (voir
+        // plus bas), mais déposer directement une carte sur la colonne Perdu
+        // appelait updateStatus() sans jamais rien demander : une action aussi
+        // destructive ne doit pas dépendre du chemin utilisé pour y arriver.
+        // La carte "rebondit" à sa position d'origine tant que ce n'est pas
+        // confirmé, exactement comme un rollback d'erreur de mutation.
+        setPendingLostLeadId(active.id as string);
+      } else {
+        updateStatus({ leadId: active.id as string, status: overColumn.status });
+      }
     }
   };
 

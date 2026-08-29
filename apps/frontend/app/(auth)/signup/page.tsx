@@ -6,6 +6,7 @@ import { zodResolver } from '@hookform/resolvers/zod';
 import { z } from 'zod';
 import { useRouter, useSearchParams } from 'next/navigation';
 import Link from 'next/link';
+import { useQueryClient } from '@tanstack/react-query';
 import api from '@/lib/api';
 import { useAuthStore } from '@/store';
 import { Button } from '@/components/ui/button';
@@ -28,6 +29,7 @@ function SignupForm() {
   const router = useRouter();
   const searchParams = useSearchParams();
   const { setToken, setUser } = useAuthStore();
+  const queryClient = useQueryClient();
   const { toast } = useToast();
 
   const {
@@ -46,6 +48,10 @@ function SignupForm() {
         '/auth/signup',
         data,
       );
+      // Purge défensive du cache React Query — voir login/page.tsx et
+      // Sidebar.handleLogout (même fuite potentielle inter-comptes sur un
+      // poste partagé, ici pour l'inscription juste après une déconnexion).
+      queryClient.clear();
       setToken(response.data.accessToken);
       setUser(response.data.user);
       router.push('/dashboard');
