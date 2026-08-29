@@ -62,11 +62,19 @@ export enum ToneEntity {
 }
 
 export enum DeliveryStatus {
+  // Ligne "réservée" pendant l'envoi SMTP/SendGrid lui-même (voir
+  // OutreachService.sendEmail, migration V27) — jamais vue par l'utilisateur
+  // plus de quelques secondes en pratique, sauf crash serveur en plein envoi.
   PENDING = 'PENDING',
   SENT = 'SENT',
   BOUNCED = 'BOUNCED',
   OPENED = 'OPENED',
   REPLIED = 'REPLIED',
+  // Réservation créée puis envoi SMTP/SendGrid effectivement échoué — l'email
+  // n'est JAMAIS parti chez le prospect (contrairement à BOUNCED, qui suppose
+  // une remise puis un rejet). Ne compte ni pour le quota du jour ni pour le
+  // dédoublonnage "déjà envoyé" — l'utilisateur peut réessayer normalement.
+  FAILED = 'FAILED',
 }
 
 export enum FollowUpType {

@@ -54,7 +54,7 @@ interface OutreachEmail {
   id: string;
   subject: string;
   sentAt: string | null;
-  deliveryStatus: 'PENDING' | 'SENT' | 'BOUNCED' | 'OPENED' | 'REPLIED';
+  deliveryStatus: 'PENDING' | 'SENT' | 'BOUNCED' | 'OPENED' | 'REPLIED' | 'FAILED';
   type: string | null;
   createdAt: string;
 }
@@ -65,6 +65,9 @@ const DELIVERY_CONFIG: Record<OutreachEmail['deliveryStatus'], { label: string; 
   OPENED:  { label: 'Ouvert',      className: 'bg-green-100 text-green-700',       Icon: MailOpen },
   BOUNCED: { label: 'Bounce',      className: 'bg-red-100 text-red-700',           Icon: MailX },
   REPLIED: { label: 'Répondu',     className: 'bg-violet-100 text-violet-700',     Icon: CornerUpLeft },
+  // Réservation dont l'envoi SMTP/SendGrid a concrètement échoué — jamais
+  // parti chez le prospect (contrairement à BOUNCED). Voir migration V27.
+  FAILED:  { label: 'Échec envoi', className: 'bg-red-100 text-red-700',           Icon: AlertCircle },
 };
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
@@ -983,8 +986,14 @@ export default function LeadDetailPage() {
           )}
 
           {/* Nudge: message ready — gated on latestDoneMessage (not latestMessage) so a
-              FAILED regeneration attempt doesn't hide a still-sendable earlier sequence. */}
-          {latestDoneMessage && outreachEmails && outreachEmails.length === 0 && lead.contactEmail && (
+              FAILED regeneration attempt doesn't hide a still-sendable earlier sequence.
+              On exclut aussi les OutreachEmail en FAILED du calcul : un envoi dont le
+              SMTP/SendGrid a concrètement échoué n'est jamais parti chez le prospect
+              (voir migration V27) — le lead reste "prêt à envoyer", pas juste "déjà tenté". */}
+          {latestDoneMessage
+            && outreachEmails
+            && outreachEmails.filter((e) => e.deliveryStatus !== 'FAILED').length === 0
+            && lead.contactEmail && (
             <Card className="border-blue-200 bg-blue-50/40">
               <CardContent className="py-4">
                 <div className="flex items-start gap-3">

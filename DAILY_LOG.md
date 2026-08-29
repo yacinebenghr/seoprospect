@@ -2,6 +2,62 @@
 
 ---
 
+## [2026-08-29] — Daily Dev Session
+
+### Démarrage de session — constat critique
+
+`STATUS.md` n'existait pas (créé ce soir, voir racine du projet). Le dernier
+commit réel remontait au 17/07 (`git log`) alors que `DAILY_LOG.md` documentait
+des sessions jusqu'au 31/07 : **4 sessions de travail (22/07, 29/07, 30/07,
+31/07) existaient uniquement dans le working directory, jamais committées.**
+Cause racine identifiée : deux fichiers `.git/index.lock`/`.git/index2.lock`
+orphelins (horodatés 28/08, probablement un processus git tué en plein commit
+sur ce mount FUSE Windows→Linux) bloquaient silencieusement `git add`/`git
+commit` depuis — `git status`/`git diff` fonctionnaient normalement, donnant
+une fausse impression que tout allait bien. Le mount refuse `rm`/`unlink` sur
+ce type de fichier (`EPERM`, même famille que le blocage `pnpm install`
+documenté depuis des mois) mais accepte `fs.renameSync` (Node) — contournement
+utilisé pour déplacer les locks hors du chemin, sans toucher au contenu du
+repo. Vérifié avant tout commit : les 45 fichiers modifiés/créés parsent sans
+erreur de syntaxe (AST check, `tsc` complet toujours indisponible — symlinks
+`node_modules` cassés sur ce même mount, `EIO` à la lecture) et le contenu
+staged était strictement identique au working tree. Commit `0b12410`.
+**Root cause à surveiller** : si un futur commit échoue à nouveau avec "Another
+git process seems to be running", c'est très probablement le même verrou
+orphelin — le contournement ci-dessus (renommer plutôt que supprimer) doit être
+réappliqué avant de conclure à un vrai blocage.
+
+Build/démarrage : `pnpm` absent du sandbox (confirmé une fois, non re-tenté,
+cohérent avec les sessions précédentes). Pas de régression fonctionnelle
+détectée dans le diff des 4 sessions rattrapées (revue déjà faite session par
+session dans les entrées ci-dessous).
+
+### Completed (1 item)
+
+- **P1 — Quota journalier d'emails contournable par des requêtes concurrentes visant des leads différents (`OutreachService.sendEmail`)** : point laissé explicitement en suspens le 31/07. Le comptage "envoyés aujourd'hui" + la décision quota étaient un SELECT suivi d'une décision, non atomique — N requêtes concurrentes visant N leads différents pouvaient toutes lire le même compteur avant qu'aucune n'ait committé, dépassant le quota (contournement du principal levier de monétisation). `AuditsService`/`MessagesService` avaient déjà ce correctif (31/07) via un verrou advisory Postgres tenu pendant tout leur traitement — mais `sendEmail` ne pouvait pas faire pareil : son envoi SMTP/SendGrid est **synchrone dans la requête** (jusqu'à 30s de timeout), et tenir un verrou/transaction pendant un appel réseau externe aussi long aurait bloqué un slot de la pool de connexions DB pendant toute sa durée. Corrigé en **découplant la réservation du quota de l'envoi lui-même** : (1) sous verrou advisory (rapide, jamais tenu pendant l'appel réseau), comptage du quota (emails SENT aujourd'hui + réservations PENDING actives depuis <2min) et insertion immédiate d'une ligne `OutreachEmail` en `delivery_status = PENDING` ; (2) hors verrou, l'appel SMTP/SendGrid lent a lieu ; (3) la ligne réservée passe à `SENT` (+ `sent_at`) si l'envoi réussit, à un nouveau statut `FAILED` s'il échoue (l'email n'est jamais parti — ne doit bloquer ni un futur quota, ni un nouvel essai sur ce lead, contrairement à `BOUNCED` qui suppose une remise puis un rejet). Migration V27 : ajoute `FAILED` à l'enum `delivery_status` et recrée l'index unique anti-doublon (V22) en excluant les lignes `FAILED` (sinon un premier essai échoué bloquerait *définitivement* tout renvoi vers ce lead). Frontend mis à jour aux 2 endroits qui traitaient toute ligne "type email initial" comme "déjà envoyé" sans regarder son statut : `leads/[id]/messages/page.tsx` (bouton "Envoyer" réapparaît après un échec) et `leads/[id]/page.tsx` (badge "Échec envoi" dédié + le nudge "Prêt à envoyer" réapparaît). Fichiers : `apps/backend/src/database/entities/enums.ts`, `apps/backend/src/database/migrations/V27__outreach_email_quota_reservation.sql` (nouveau), `apps/backend/src/modules/outreach/outreach.service.ts`, `apps/frontend/app/(dashboard)/leads/[id]/messages/page.tsx`, `apps/frontend/app/(dashboard)/leads/[id]/page.tsx`.
+
+### Static analysis fixes
+- `tsc` complet toujours impossible (symlinks `node_modules` cassés sur ce mount — `EIO` à la lecture, pas juste l'`EPERM` habituel de `pnpm install`, à signaler à l'infra). AST check (`ts.createSourceFile`) sur les 4 fichiers modifiés ce soir + les 45 fichiers rattrapés des sessions précédentes → zéro erreur de syntaxe sur les 49.
+- Vérifié manuellement (substitut du cross-file type-check) : `Brackets`/`Not` correctement importés depuis `typeorm` dans `outreach.service.ts` ; le type `OutreachEmailRow['deliveryStatus']`/`OutreachEmail['deliveryStatus']` étendu à `'FAILED'` aux 2 endroits frontend concernés, cohérent avec l'enum backend ; `DELIVERY_CONFIG` couvre bien les 6 valeurs (plus de fallback silencieux vers `SENT` pour un envoi en échec).
+
+### Next session priorities
+- P0 (persistant) : `pnpm install` + `tsc --noEmit` + `pnpm build` — toujours impossible dans ce sandbox. Cette fois, en plus de l'`EPERM` habituel sur `pnpm install`, les symlinks déjà présents dans `apps/backend/node_modules`/`apps/frontend/node_modules` renvoient `EIO` à la lecture (pas juste absents) — potentiellement un souci différent du blocage `pnpm install` documenté depuis des mois, à vérifier côté infra si possible (le mount FUSE semble se dégrader, pas juste refuser l'écriture).
+- P0 : vérifier en conditions réelles la nouvelle réservation de quota email : lancer des envois quasi simultanés sur plusieurs leads différents pour un compte proche de `emailQuotaDaily` → au plus `emailQuotaDaily` doivent réussir. Vérifier aussi le cas d'échec SMTP/SendGrid (mauvaise config volontaire) : la ligne doit passer à `FAILED`, le bouton "Envoyer" doit redevenir disponible immédiatement pour ce lead, ET l'envoi ne doit pas avoir consommé de quota au-delà du réel.
+- P0 : avant d'appliquer `V27__outreach_email_quota_reservation.sql` en production, noter que `ALTER TYPE ... ADD VALUE` ne peut pas être suivi, dans la MÊME transaction, de son utilisation (limitation Postgres <12, normalement non applicable ici vu l'absence de `BEGIN` explicite dans `migrate.sh`, mais à garder en tête si le script de migration change un jour).
+- P1 : étendre le même découplage réservation/envoi au worker de relances automatiques (`DirectProcessorService.processFollowUp`, `direct-processor.service.ts` ~L374-409) — a la même forme de check quota non-atomique, mais risque jugé moindre ce soir (traitement séquentiel par un scheduler, pas directement exposé à des clics utilisateur concurrents) donc volontairement pas traité pour rester sur un scope fini et bien vérifié plutôt que d'étendre le changement sans temps de le revérifier.
+- P1 : `GET /followups` sans filtre de statut (onglet Historique) toujours sans limite (signalé 31/07, non traité).
+- P1 (hérité) : Stripe E2E avec clés de test (reporté ×23 — non exécutable dans le sandbox).
+- P3 (hérités) : Realtime Authorization Supabase (canaux privés) ; endpoint `POST /auth/smtp/test` sans configuration ad hoc ; tableau utilisateurs du Panel Admin sans pagination au-delà des 200 plus récents ; `leadScore` par défaut à `0` indistinguable d'un vrai score PageSpeed de 0.
+
+### Files changed
+- `apps/backend/src/database/entities/enums.ts`
+- `apps/backend/src/database/migrations/V27__outreach_email_quota_reservation.sql` (nouveau)
+- `apps/backend/src/modules/outreach/outreach.service.ts`
+- `apps/frontend/app/(dashboard)/leads/[id]/messages/page.tsx`
+- `apps/frontend/app/(dashboard)/leads/[id]/page.tsx`
+
+---
+
 ## [2026-07-31] — Daily Dev Session
 
 ### Completed (5 items)

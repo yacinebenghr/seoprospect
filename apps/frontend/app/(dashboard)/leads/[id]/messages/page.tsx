@@ -81,6 +81,7 @@ interface OutreachEmailRow {
   type: string | null; // null = email initial ; FOLLOWUP_1/FOLLOWUP_2/FINAL = relances
   sentAt: string | null;
   subject: string;
+  deliveryStatus: 'PENDING' | 'SENT' | 'BOUNCED' | 'OPENED' | 'REPLIED' | 'FAILED';
 }
 
 const OUTREACH_TYPE_BADGES: Record<string, { label: string; color: string }> = {
@@ -161,7 +162,10 @@ export default function MessagesPage() {
   // messageId le masquait après une régénération (nouvel id) et laissait
   // croire qu'aucun email n'était encore parti — le bouton "Envoyer" aurait
   // réapparu pour un lead déjà contacté.
-  const sentEmail = outreachEmails?.find((o) => !o.type) ?? null;
+  // Exclut FAILED : une réservation dont l'envoi SMTP/SendGrid a concrètement
+  // échoué n'est jamais partie chez le prospect — le bouton "Envoyer" doit
+  // rester disponible pour réessayer (voir outreach.service.ts, migration V27).
+  const sentEmail = outreachEmails?.find((o) => !o.type && o.deliveryStatus !== 'FAILED') ?? null;
 
   useEffect(() => {
     setEdits({});
