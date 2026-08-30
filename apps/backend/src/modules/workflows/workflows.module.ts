@@ -9,6 +9,7 @@ import { FollowUp } from '@/database/entities/follow-up.entity';
 import { User } from '@/database/entities/user.entity';
 import { PipelineModule } from '@/modules/pipeline/pipeline.module';
 import { LeadsModule } from '@/modules/leads/leads.module';
+import { OutreachModule } from '@/modules/outreach/outreach.module';
 import { WorkflowsService } from './workflows.service';
 import { WorkflowsScheduler } from './workflows.scheduler';
 import { N8nClient } from './n8n.client';
@@ -20,6 +21,9 @@ import { DirectProcessorService } from './direct-processor.service';
     TypeOrmModule.forFeature([WorkflowQueue, Audit, Message, Lead, OutreachEmail, FollowUp, User]),
     PipelineModule,
     LeadsModule,
+    // Pour EmailQuotaReservationService, réutilisé par DirectProcessorService
+    // .processFollowUp — voir email-quota-reservation.service.ts.
+    OutreachModule,
   ],
   controllers: [CallbackController],
   providers: [WorkflowsService, WorkflowsScheduler, N8nClient, DirectProcessorService],

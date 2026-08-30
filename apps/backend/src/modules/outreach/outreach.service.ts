@@ -6,7 +6,7 @@ import {
 } from '@nestjs/common';
 import * as nodemailer from 'nodemailer';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Brackets, IsNull, Not, QueryFailedError, Repository } from 'typeorm';
+import { IsNull, Not, Repository } from 'typeorm';
 import { ConfigService } from '@nestjs/config';
 import { OutreachEmail } from '@/database/entities/outreach-email.entity';
 import { FollowUp } from '@/database/entities/follow-up.entity';
@@ -25,7 +25,7 @@ import { LeadsRepository } from '@/modules/leads/leads.repository';
 import { AppConfig } from '@/config/configuration';
 import { PipelineService } from '@/modules/pipeline/pipeline.service';
 import { checkEmailDeliverability } from '@/common/utils/email-deliverability.util';
-import { getDayBoundaries } from '@/common/utils/timezone.util';
+import { EmailQuotaReservationService } from '@/modules/outreach/email-quota-reservation.service';
 
 @Injectable()
 export class OutreachService {
@@ -40,6 +40,7 @@ export class OutreachService {
     private readonly leadsRepo: LeadsRepository,
     private readonly config: ConfigService<AppConfig>,
     private readonly pipelineService: PipelineService,
+    private readonly quotaReservation: EmailQuotaReservationService,
   ) {}
 
   async sendEmail(userId: string, leadId: string, messageId: string): Promise<OutreachEmail> {
@@ -75,40 +76,18 @@ export class OutreachService {
     // pendant toute sa durée, risque de saturation sous charge. On découple donc
     // la RÉSERVATION (rapide : comptage + INSERT PENDING, verrouillée) de
     // l'ENVOI lui-même (lent, hors verrou) — voir migration V27 pour le détail
-    // du raisonnement et le nouveau statut FAILED.
+    // du raisonnement et le nouveau statut FAILED. Primitives de verrou/comptage/
+    // insertion partagées avec DirectProcessorService.processFollowUp depuis le
+    // 30/08 (voir EmailQuotaReservationService) — même clé de verrou, donc un
+    // envoi manuel et une relance automatique pour le même utilisateur se
+    // sérialisent correctement l'un contre l'autre.
     const outreachEmail = await this.outreachRepo.manager.transaction(async (manager) => {
-      await manager.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`${userId}:email-quota`]);
+      await this.quotaReservation.acquireLock(manager, userId);
 
       if (user) {
         // Bornes de journée en heure de Paris (marché cible), pas en heure
-        // locale du serveur — sinon un serveur en UTC réinitialiserait le
-        // quota à 1h/2h du matin heure française au lieu de minuit.
-        const { start: today, end: tomorrow } = getDayBoundaries();
-
-        // Compte à la fois (a) les emails réellement envoyés aujourd'hui
-        // (sent_at, comme avant) ET (b) toute réservation PENDING en cours
-        // depuis moins de 2 minutes (large marge au-dessus des 30s de timeout
-        // SMTP/SendGrid) — sans (b), N requêtes concurrentes visant N leads
-        // DIFFÉRENTS liraient toutes le même compteur "envoyés aujourd'hui"
-        // avant qu'aucune n'ait committé sa réservation, et pourraient donc
-        // TOUTES dépasser le quota journalier (exactement le bug laissé en
-        // suspens le 31/07). Fenêtre de 2 minutes plutôt qu'un état PENDING
-        // sans limite de temps : borne le pire cas (process tué en plein envoi,
-        // ligne PENDING orpheline) à 2 minutes de slot "gelé" au lieu d'un
-        // blocage définitif jusqu'au lendemain.
-        const emailsToday = await manager
-          .createQueryBuilder(OutreachEmail, 'o')
-          .innerJoin('o.lead', 'l')
-          .where('l.userId = :userId', { userId })
-          .andWhere(
-            new Brackets((qb) => {
-              qb.where(
-                'o.deliveryStatus IN (:...sentStatuses) AND o.sentAt >= :today AND o.sentAt < :tomorrow',
-                { sentStatuses: [DeliveryStatus.SENT, DeliveryStatus.OPENED, DeliveryStatus.REPLIED, DeliveryStatus.BOUNCED], today, tomorrow },
-              ).orWhere("o.deliveryStatus = 'PENDING' AND o.createdAt >= NOW() - INTERVAL '2 minutes'");
-            }),
-          )
-          .getCount();
+        // locale du serveur — voir EmailQuotaReservationService.countTodayEmails.
+        const emailsToday = await this.quotaReservation.countTodayEmails(manager, userId);
 
         if (emailsToday >= user.emailQuotaDaily) {
           throw new BadRequestException(
@@ -147,31 +126,11 @@ export class OutreachService {
         );
       }
 
-      const reserved = manager.create(OutreachEmail, {
-        leadId,
-        messageId,
-        subject: message.subject!,
-        body: message.firstMessage!,
-        sentAt: null,
-        deliveryStatus: DeliveryStatus.PENDING,
-      });
-      try {
-        await manager.save(reserved);
-      } catch (err: unknown) {
-        // Dernier rempart contre un double envoi concurrent malgré le verrou
-        // ci-dessus (idx_outreach_emails_unique_initial_send, migration V22/V27) —
-        // même logique défensive que partout ailleurs dans ce fichier.
-        if (err instanceof QueryFailedError && (err.driverError as { code?: string })?.code === '23505') {
-          this.logger.error(
-            `Duplicate outreach email reservation detected at DB level for lead ${leadId} despite the advisory lock.`,
-          );
-          throw new BadRequestException(
-            "Un email initial vient d'être enregistré pour ce lead par une autre requête (double-clic ou onglet concurrent) — vérifiez l'historique d'envoi avant de renvoyer.",
-          );
-        }
-        throw err;
-      }
-      return reserved;
+      return this.quotaReservation.insertReservation(
+        manager,
+        { leadId, messageId, subject: message.subject!, body: message.firstMessage!, type: null },
+        "Un email initial vient d'être enregistré pour ce lead par une autre requête (double-clic ou onglet concurrent) — vérifiez l'historique d'envoi avant de renvoyer.",
+      );
     });
 
     // Determine the send strategy: custom SMTP > SendGrid > simulated
@@ -273,18 +232,14 @@ export class OutreachService {
         provider = 'simulated';
       }
     } catch (err) {
-      await this.outreachRepo.update(outreachEmail.id, { deliveryStatus: DeliveryStatus.FAILED });
+      await this.quotaReservation.markFailed(outreachEmail);
       throw err;
     }
 
     // L'envoi a réussi : on FAIT ÉVOLUER la ligne réservée (PENDING → SENT)
     // au lieu d'en créer une nouvelle — c'est elle qui porte la contrainte
     // d'unicité anti-doublon (idx_outreach_emails_unique_initial_send).
-    outreachEmail.sentAt = new Date();
-    outreachEmail.deliveryStatus = DeliveryStatus.SENT;
-    outreachEmail.providerMessageId = providerMessageId ?? null;
-    outreachEmail.provider = provider;
-    await this.outreachRepo.save(outreachEmail);
+    await this.quotaReservation.markSent(outreachEmail, providerMessageId, provider);
 
     await this.pipelineService.updateStatus(
       leadId,

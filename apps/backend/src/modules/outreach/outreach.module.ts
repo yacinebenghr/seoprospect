@@ -12,6 +12,7 @@ import { OutreachController } from './outreach.controller';
 import { OutreachService } from './outreach.service';
 import { InboundController } from './inbound.controller';
 import { InboundService } from './inbound.service';
+import { EmailQuotaReservationService } from './email-quota-reservation.service';
 
 @Module({
   imports: [
@@ -20,7 +21,12 @@ import { InboundService } from './inbound.service';
     PipelineModule,
   ],
   controllers: [OutreachController, InboundController],
-  providers: [OutreachService, InboundService],
-  exports: [OutreachService, InboundService],
+  providers: [OutreachService, InboundService, EmailQuotaReservationService],
+  // EmailQuotaReservationService est exporté pour être réutilisé par
+  // WorkflowsModule (DirectProcessorService.processFollowUp) — voir son
+  // JSDoc pour le raisonnement (une seule source de vérité pour le
+  // verrouillage/comptage du quota d'emails, partagée entre l'envoi initial
+  // et les relances automatiques).
+  exports: [OutreachService, InboundService, EmailQuotaReservationService],
 })
 export class OutreachModule {}

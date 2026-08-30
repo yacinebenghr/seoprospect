@@ -25,7 +25,7 @@ import { AppConfig } from '@/config/configuration';
 import { AuditIssue, QuickWin } from '@seoprospect/shared';
 import { WorkflowQueue } from '@/database/entities/workflow-queue.entity';
 import { checkEmailDeliverability } from '@/common/utils/email-deliverability.util';
-import { getDayBoundaries } from '@/common/utils/timezone.util';
+import { EmailQuotaReservationService } from '@/modules/outreach/email-quota-reservation.service';
 
 interface ClaudeMessage {
   content: Array<{ type: string; text: string }>;
@@ -45,6 +45,7 @@ export class DirectProcessorService {
     private readonly pipelineService: PipelineService,
     private readonly realtime: RealtimeBroadcastService,
     private readonly config: ConfigService<AppConfig>,
+    private readonly quotaReservation: EmailQuotaReservationService,
   ) {}
 
   private async callClaude(prompt: string): Promise<string> {
@@ -371,43 +372,6 @@ Return ONLY a JSON object (no markdown, no code fences):
       return;
     }
 
-    // Quota journalier d'emails : l'envoi initial (outreach.service.ts) et
-    // l'envoi manuel de relance (followups.service.ts::sendNow) vérifient déjà
-    // emailQuotaDaily avant d'envoyer, mais ce worker automatique (J+3/J+7/J+14)
-    // ne le faisait jamais — un utilisateur FREE qui envoie 30 emails initiaux
-    // en une journée verrait quand même partir toutes ses relances des jours
-    // suivants sans aucune limite, contournant entièrement le quota qui est le
-    // principal levier de monétisation (GAP-03/GAP-06).
-    // Contrairement au corps vide ci-dessus (config cassée, définitive), un
-    // quota atteint est TRANSITOIRE — il se réinitialise le lendemain. On ne
-    // marque donc PAS la relance SKIPPED (état terminal, jamais reconsidéré) :
-    // on la laisse SCHEDULED et on retourne simplement sans envoyer. Le tick
-    // suivant du scheduler (15 min, cf. `hasLiveQueueJob`/`getDueFollowUps`
-    // dans followups.service.ts) la retrouvera toujours SCHEDULED et la
-    // ré-enqueuera automatiquement — elle partira dès que le quota du jour le
-    // permet, sans intervention. Le badge "en retard" du Centre de relances
-    // (déjà basé sur `scheduledAt`) rend ce délai visible entre-temps.
-    const sender = await this.userRepo.findOne({ where: { id: lead.userId } });
-    if (sender) {
-      // Bornes de journée en heure de Paris — voir timezone.util.ts.
-      const { start: today, end: tomorrow } = getDayBoundaries();
-
-      const emailsToday = await this.outreachEmailRepo
-        .createQueryBuilder('o')
-        .innerJoin('o.lead', 'l')
-        .where('l.userId = :userId', { userId: sender.id })
-        .andWhere('o.sentAt >= :today', { today })
-        .andWhere('o.sentAt < :tomorrow', { tomorrow })
-        .getCount();
-
-      if (emailsToday >= sender.emailQuotaDaily) {
-        this.logger.warn(
-          `Follow-up ${followUpId} deferred (not sent, stays SCHEDULED) for lead ${leadId} — daily email quota reached for user ${sender.id}, will retry on next scheduler tick`,
-        );
-        return;
-      }
-    }
-
     // Même stratégie d'envoi que l'email initial (outreach.service) :
     // SMTP personnalisé de l'utilisateur > SendGrid global > simulation dev.
     // Avant ce correctif, les relances ignoraient le SMTP perso : un utilisateur
@@ -418,77 +382,141 @@ Return ONLY a JSON object (no markdown, no code fences):
     const sg = this.config.get('sendgrid', { infer: true });
     const hasSendGrid = !!(sg?.apiKey && sg.fromEmail);
 
+    // Quota journalier d'emails : l'envoi initial (outreach.service.ts) et
+    // l'envoi manuel de relance (followups.service.ts::sendNow) vérifient déjà
+    // emailQuotaDaily avant d'envoyer ; ce worker automatique (J+3/J+7/J+14)
+    // applique désormais la MÊME réservation verrouillée que l'envoi initial
+    // (EmailQuotaReservationService, même clé de verrou par utilisateur) au
+    // lieu d'un simple SELECT non verrouillé — sans quoi une relance
+    // automatique et un envoi manuel concurrents pour le même utilisateur
+    // pouvaient tous deux lire le compteur "envoyés aujourd'hui" avant que
+    // l'un des deux ait committé sa réservation, dépassant collectivement le
+    // quota (le worker manquait aussi les réservations PENDING fraîches de
+    // l'email initial). Voir migration V27 pour le détail du raisonnement.
+    //
+    // Contrairement au corps vide ci-dessus (config cassée, définitive), un
+    // quota atteint est TRANSITOIRE — il se réinitialise le lendemain. On ne
+    // marque donc PAS la relance SKIPPED (état terminal, jamais reconsidéré) :
+    // on la laisse SCHEDULED et on retourne simplement sans envoyer. Le tick
+    // suivant du scheduler (15 min, cf. `hasLiveQueueJob`/`getDueFollowUps`
+    // dans followups.service.ts) la retrouvera toujours SCHEDULED et la
+    // ré-enqueuera automatiquement — elle partira dès que le quota du jour le
+    // permet, sans intervention. Le badge "en retard" du Centre de relances
+    // (déjà basé sur `scheduledAt`) rend ce délai visible entre-temps.
+    let outreachEmail: OutreachEmail | null = null;
+    if (user) {
+      outreachEmail = await this.outreachEmailRepo.manager.transaction(async (manager) => {
+        await this.quotaReservation.acquireLock(manager, user.id);
+        const emailsToday = await this.quotaReservation.countTodayEmails(manager, user.id);
+        if (emailsToday >= user.emailQuotaDaily) {
+          return null;
+        }
+        return this.quotaReservation.insertReservation(
+          manager,
+          { leadId, messageId, subject, body, type },
+          "Une relance vient déjà d'être réservée pour ce lead par une autre requête concurrente — vérifiez l'historique d'envoi.",
+        );
+      });
+
+      if (!outreachEmail) {
+        this.logger.warn(
+          `Follow-up ${followUpId} deferred (not sent, stays SCHEDULED) for lead ${leadId} — daily email quota reached for user ${user.id}, will retry on next scheduler tick`,
+        );
+        return;
+      }
+    }
+
     let providerMessageId: string | undefined;
     let provider: string;
 
-    if (hasCustomSmtp) {
-      const transport = nodemailer.createTransport({
-        host: user!.smtpHost!,
-        port: user!.smtpPort ?? 587,
-        secure: (user!.smtpPort ?? 587) === 465,
-        auth: { user: user!.smtpUser!, pass: user!.smtpPass! },
-        connectionTimeout: 20_000,
-        greetingTimeout: 15_000,
-        socketTimeout: 30_000,
-      });
-      try {
-        const info = await transport.sendMail({
-          from: user!.smtpFrom ?? user!.smtpUser!,
-          to: lead.contactEmail,
-          subject,
-          text: body,
+    // Comme pour l'email initial (outreach.service.ts), tout échec d'envoi
+    // fait transiter la réservation PENDING vers FAILED avant de laisser
+    // remonter l'erreur — sinon la ligne resterait orpheline jusqu'à sa
+    // péremption de 2 minutes, gelant inutilement un slot de quota.
+    try {
+      if (hasCustomSmtp) {
+        const transport = nodemailer.createTransport({
+          host: user!.smtpHost!,
+          port: user!.smtpPort ?? 587,
+          secure: (user!.smtpPort ?? 587) === 465,
+          auth: { user: user!.smtpUser!, pass: user!.smtpPass! },
+          connectionTimeout: 20_000,
+          greetingTimeout: 15_000,
+          socketTimeout: 30_000,
         });
-        providerMessageId = info.messageId;
-      } finally {
-        transport.close();
-      }
-      provider = 'smtp';
-      this.logger.log(`Follow-up sent via custom SMTP to ${lead.contactEmail}`);
-    } else if (hasSendGrid) {
-      const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), 30_000);
-      try {
-        const response = await fetch('https://api.sendgrid.com/v3/mail/send', {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${sg!.apiKey}`,
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({
-            personalizations: [{ to: [{ email: lead.contactEmail }] }],
-            from: { email: sg!.fromEmail },
+        try {
+          const info = await transport.sendMail({
+            from: user!.smtpFrom ?? user!.smtpUser!,
+            to: lead.contactEmail,
             subject,
-            content: [{ type: 'text/plain', value: body }],
-          }),
-          signal: controller.signal,
-        });
-        if (!response.ok) {
-          const errText = await response.text().catch(() => '');
-          throw new Error(`SendGrid error ${response.status}: ${errText}`);
+            text: body,
+          });
+          providerMessageId = info.messageId;
+        } finally {
+          transport.close();
         }
-        providerMessageId = response.headers.get('x-message-id') ?? undefined;
-      } finally {
-        clearTimeout(timeout);
+        provider = 'smtp';
+        this.logger.log(`Follow-up sent via custom SMTP to ${lead.contactEmail}`);
+      } else if (hasSendGrid) {
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), 30_000);
+        try {
+          const response = await fetch('https://api.sendgrid.com/v3/mail/send', {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${sg!.apiKey}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({
+              personalizations: [{ to: [{ email: lead.contactEmail }] }],
+              from: { email: sg!.fromEmail },
+              subject,
+              content: [{ type: 'text/plain', value: body }],
+            }),
+            signal: controller.signal,
+          });
+          if (!response.ok) {
+            const errText = await response.text().catch(() => '');
+            throw new Error(`SendGrid error ${response.status}: ${errText}`);
+          }
+          providerMessageId = response.headers.get('x-message-id') ?? undefined;
+        } finally {
+          clearTimeout(timeout);
+        }
+        provider = 'sendgrid';
+      } else {
+        this.logger.warn(`No email provider configured — simulating follow-up send to ${lead.contactEmail}`);
+        providerMessageId = `sim-${Date.now()}`;
+        provider = 'simulated';
       }
-      provider = 'sendgrid';
-    } else {
-      this.logger.warn(`No email provider configured — simulating follow-up send to ${lead.contactEmail}`);
-      providerMessageId = `sim-${Date.now()}`;
-      provider = 'simulated';
+    } catch (err) {
+      if (outreachEmail) {
+        await this.quotaReservation.markFailed(outreachEmail);
+      }
+      throw err;
     }
 
-    const outreachEmail = this.outreachEmailRepo.create({
-      leadId,
-      messageId,
-      type,
-      subject,
-      body,
-      sentAt: new Date(),
-      deliveryStatus: DeliveryStatus.SENT,
-      providerMessageId,
-      provider,
-    });
-    await this.outreachEmailRepo.save(outreachEmail);
+    if (outreachEmail) {
+      // Fait évoluer la réservation PENDING vers SENT (cas normal).
+      await this.quotaReservation.markSent(outreachEmail, providerMessageId, provider);
+    } else {
+      // Cas résiduel : lead.userId ne pointe vers aucun utilisateur existant
+      // (incohérence de données) — aucune réservation n'a pu être créée plus
+      // haut faute de quota à vérifier. On garde l'ancien comportement
+      // (création directe de la ligne SENT) plutôt que de bloquer l'envoi.
+      const created = this.outreachEmailRepo.create({
+        leadId,
+        messageId,
+        type,
+        subject,
+        body,
+        sentAt: new Date(),
+        deliveryStatus: DeliveryStatus.SENT,
+        providerMessageId,
+        provider,
+      });
+      await this.outreachEmailRepo.save(created);
+    }
 
     followUp.status = FollowUpStatus.SENT;
     followUp.executedAt = new Date();
