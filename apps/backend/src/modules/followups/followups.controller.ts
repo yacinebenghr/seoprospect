@@ -11,7 +11,13 @@ export class FollowupsController {
 
   @Get()
   findAll(@CurrentUser() user: JwtUser, @Query() filter: FilterFollowUpsDto) {
-    return this.followupsService.getFollowUps(user.userId, filter.status, filter.leadId, filter.due);
+    return this.followupsService.getFollowUps(
+      user.userId,
+      filter.status,
+      filter.leadId,
+      filter.due,
+      filter.history,
+    );
   }
 
   @Patch(':id/reschedule')

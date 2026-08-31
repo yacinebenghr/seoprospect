@@ -28,6 +28,14 @@ const TERMINAL_STATUSES: PipelineStatusEntity[] = [
 export class FollowupsService {
   private readonly logger = new Logger(FollowupsService.name);
 
+  // L'onglet Historique n'a jamais eu de borne : chaque ouverture chargeait
+  // TOUTES les relances SENT/SKIPPED/CANCELLED d'un compte, y compris celles
+  // vieilles de plusieurs mois — ce nombre grossit indéfiniment sur un compte
+  // actif de longue date. Bornée aux 200 plus récentes (déjà l'ordre de tri
+  // utile pour cet onglet) — même principe que KANBAN_LEAD_LIMIT dans
+  // pipeline.service.ts.
+  private static readonly HISTORY_LIMIT = 200;
+
   constructor(
     @InjectRepository(FollowUp) private readonly followUpRepo: Repository<FollowUp>,
     @InjectRepository(WorkflowQueue) private readonly queueRepo: Repository<WorkflowQueue>,
@@ -60,6 +68,7 @@ export class FollowupsService {
     status?: FollowUpStatus,
     leadId?: string,
     due?: boolean,
+    history?: boolean,
   ): Promise<FollowUp[]> {
     const qb = this.followUpRepo
       .createQueryBuilder('fu')
@@ -68,6 +77,10 @@ export class FollowupsService {
 
     if (status) {
       qb.andWhere('fu.status = :status', { status });
+    } else if (history) {
+      // Pas de statut explicite : l'historique exclut les relances encore
+      // planifiées (déjà affichées dans l'onglet "À venir").
+      qb.andWhere('fu.status != :scheduled', { scheduled: FollowUpStatus.SCHEDULED });
     }
     if (leadId) {
       qb.andWhere('fu.leadId = :leadId', { leadId });
@@ -77,6 +90,15 @@ export class FollowupsService {
     }
 
     qb.leftJoinAndSelect('fu.lead', 'leadData');
+
+    if (history) {
+      // Plus récentes (exécutées ou ignorées) en premier, bornées — voir
+      // HISTORY_LIMIT. COALESCE : une relance SKIPPED n'a pas d'executedAt.
+      return qb
+        .orderBy('COALESCE(fu.executedAt, fu.scheduledAt)', 'DESC')
+        .take(FollowupsService.HISTORY_LIMIT)
+        .getMany();
+    }
     return qb.orderBy('fu.scheduledAt', 'ASC').getMany();
   }
 

@@ -126,20 +126,18 @@ export default function FollowUpsPage() {
   // Historique : relances envoyées / annulées / ignorées. Avant, elles
   // disparaissaient sans laisser de trace — impossible de vérifier qu'une
   // relance était bien partie ou pourquoi elle avait été ignorée.
+  // Filtrage, tri (plus récent d'abord) et plafond (200) désormais côté
+  // backend — voir FollowupsService.HISTORY_LIMIT — un compte actif de
+  // longue date ne télécharge plus la totalité de son historique à chaque
+  // ouverture de l'onglet.
   const { data: historyData, isLoading: historyLoading, isError: historyError } = useQuery({
     queryKey: ['followups-history'],
     queryFn: async (): Promise<FollowUp[]> => {
-      const { data } = await api.get('/followups');
+      const { data } = await api.get('/followups', { params: { history: true } });
       return Array.isArray(data) ? data : [];
     },
   });
-  const history = (historyData ?? [])
-    .filter((fu) => fu.status !== 'SCHEDULED')
-    .sort(
-      (a, b) =>
-        new Date(b.executedAt ?? b.scheduledAt).getTime() -
-        new Date(a.executedAt ?? a.scheduledAt).getTime(),
-    );
+  const history = historyData ?? [];
 
   const { mutate: cancel, isPending: cancelling } = useMutation({
     mutationFn: (id: string) => api.patch(`/followups/${id}/cancel`),
