@@ -1,6 +1,6 @@
 'use client';
 
-import { Suspense, useState, useCallback, useEffect } from 'react';
+import { Suspense, useState, useCallback, useEffect, useMemo } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useLeads } from '@/hooks/useLeads';
@@ -193,7 +193,7 @@ function LeadsPageContent() {
     }
   }, [data, page]);
 
-  const leads = data?.data ?? [];
+  const leads = useMemo(() => data?.data ?? [], [data]);
 
   const toggleSelect = useCallback((id: string) => {
     setSelectedIds((prev) => {
