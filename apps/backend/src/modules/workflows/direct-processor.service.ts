@@ -22,10 +22,14 @@ import {
 import { PipelineService } from '@/modules/pipeline/pipeline.service';
 import { RealtimeBroadcastService } from '@/modules/pipeline/realtime-broadcast.service';
 import { AppConfig } from '@/config/configuration';
-import { AuditIssue, QuickWin } from '@seoprospect/shared';
 import { WorkflowQueue } from '@/database/entities/workflow-queue.entity';
 import { checkEmailDeliverability } from '@/common/utils/email-deliverability.util';
 import { EmailQuotaReservationService } from '@/modules/outreach/email-quota-reservation.service';
+import {
+  extractJsonObject,
+  normalizeAuditResult,
+  normalizeMessageResult,
+} from './claude-output.parser';
 
 interface ClaudeMessage {
   content: Array<{ type: string; text: string }>;
@@ -80,29 +84,6 @@ export class DirectProcessorService {
       return data.content?.[0]?.text ?? '';
     } finally {
       clearTimeout(timeout);
-    }
-  }
-
-  private parseJsonSafe(text: string): Record<string, unknown> {
-    // Strip markdown code fences if present
-    const stripped = text
-      .replace(/^```(?:json)?\s*/im, '')
-      .replace(/\s*```\s*$/im, '')
-      .trim();
-
-    try {
-      return JSON.parse(stripped) as Record<string, unknown>;
-    } catch {
-      // Try extracting the first JSON object
-      const match = stripped.match(/\{[\s\S]*\}/);
-      if (match) {
-        try {
-          return JSON.parse(match[0]) as Record<string, unknown>;
-        } catch {
-          return {};
-        }
-      }
-      return {};
     }
   }
 
@@ -187,14 +168,17 @@ Return ONLY a JSON object with this exact structure (no markdown, no code fences
 
     const raw = await this.callClaude(prompt);
     this.logger.debug(`Claude raw response (audit): ${raw.substring(0, 200)}`);
-    const parsed = this.parseJsonSafe(raw);
+    // Une réponse inexploitable lève InvalidClaudeOutputError → le job passe en
+    // échec et la file le retente avec backoff (workflows.scheduler.ts), au lieu
+    // de persister un audit vide marqué DONE. Voir claude-output.parser.ts.
+    const result = normalizeAuditResult(extractJsonObject(raw), pagespeedScore);
 
     audit.status = AuditStatusEntity.DONE;
-    audit.seoScore = (parsed.seoScore as number) ?? pagespeedScore;
-    audit.issues = ((parsed.issues as AuditIssue[]) ?? []);
-    audit.quickWins = ((parsed.quickWins as QuickWin[]) ?? []);
-    audit.salesAngle = (parsed.salesAngle as string) ?? null;
-    audit.summary = (parsed.summary as string) ?? null;
+    audit.seoScore = result.seoScore;
+    audit.issues = result.issues;
+    audit.quickWins = result.quickWins;
+    audit.salesAngle = result.salesAngle;
+    audit.summary = result.summary;
     audit.generatedAt = new Date();
     await this.auditRepo.save(audit);
 
@@ -274,15 +258,17 @@ Return ONLY a JSON object (no markdown, no code fences):
 
     const raw = await this.callClaude(prompt);
     this.logger.debug(`Claude raw response (message): ${raw.substring(0, 200)}`);
-    const parsed = this.parseJsonSafe(raw);
+    // Premier email vide ou JSON illisible → InvalidClaudeOutputError → retry
+    // par la file plutôt qu'un message DONE sans contenu (voir claude-output.parser.ts).
+    const result = normalizeMessageResult(extractJsonObject(raw));
 
     message.tone = (tone as ToneEntity) ?? ToneEntity.PROFESSIONAL;
     message.status = MessageStatusEntity.DONE;
-    message.subject = (parsed.subject as string) ?? 'Opportunités SEO pour votre entreprise';
-    message.firstMessage = (parsed.firstMessage as string) ?? '';
-    message.followUp1 = (parsed.followUp1 as string) ?? '';
-    message.followUp2 = (parsed.followUp2 as string) ?? '';
-    message.finalFollowUp = (parsed.finalFollowUp as string) ?? '';
+    message.subject = result.subject;
+    message.firstMessage = result.firstMessage;
+    message.followUp1 = result.followUp1;
+    message.followUp2 = result.followUp2;
+    message.finalFollowUp = result.finalFollowUp;
     await this.messageRepo.save(message);
 
     await this.pipelineService.updateStatus(
