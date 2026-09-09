@@ -26,14 +26,27 @@ import { WorkflowQueue } from '@/database/entities/workflow-queue.entity';
 import { checkEmailDeliverability } from '@/common/utils/email-deliverability.util';
 import { EmailQuotaReservationService } from '@/modules/outreach/email-quota-reservation.service';
 import {
+  ClaudeResponseTruncatedError,
   extractJsonObject,
+  retryTokenBudget,
   normalizeAuditResult,
   normalizeMessageResult,
 } from './claude-output.parser';
 
 interface ClaudeMessage {
   content: Array<{ type: string; text: string }>;
+  stop_reason?: string | null;
 }
+
+/**
+ * Budgets de sortie par type d'appel. `max_tokens` est un plafond, pas un
+ * forfait : la facturation porte sur les tokens réellement produits, donc un
+ * plafond large ne coûte rien de plus tant que les réponses restent normales.
+ * À l'inverse, un plafond trop bas tronque le JSON en plein milieu et fait
+ * échouer le job après avoir déjà payé l'appel — le pire des deux mondes.
+ */
+const MAX_TOKENS_AUDIT = 4000;
+const MAX_TOKENS_MESSAGE = 3000;
 
 @Injectable()
 export class DirectProcessorService {
@@ -52,7 +65,7 @@ export class DirectProcessorService {
     private readonly quotaReservation: EmailQuotaReservationService,
   ) {}
 
-  private async callClaude(prompt: string): Promise<string> {
+  private async callClaude(prompt: string, maxTokens: number): Promise<string> {
     const claudeApiKey = this.config.get('claude', { infer: true })?.apiKey;
     if (!claudeApiKey) throw new Error('CLAUDE_API_KEY not configured');
 
@@ -69,7 +82,7 @@ export class DirectProcessorService {
         },
         body: JSON.stringify({
           model: 'claude-sonnet-4-6',
-          max_tokens: 2000,
+          max_tokens: maxTokens,
           messages: [{ role: 'user', content: prompt }],
         }),
         signal: controller.signal,
@@ -81,6 +94,18 @@ export class DirectProcessorService {
       }
 
       const data = (await res.json()) as ClaudeMessage;
+
+      // Une réponse tronquée est un JSON coupé en plein milieu : sans ce test
+      // elle remonterait comme une vague « réponse IA illisible ». On la
+      // distingue pour que la cause apparaisse telle quelle dans `lastError`
+      // côté UI — et parce que la tentative suivante repart avec un budget
+      // doublé (`retryTokenBudget`), donc le retry a une chance d'aboutir.
+      if (data.stop_reason === 'max_tokens') {
+        throw new ClaudeResponseTruncatedError(
+          `Réponse IA tronquée : plafond de ${maxTokens} tokens atteint`,
+        );
+      }
+
       return data.content?.[0]?.text ?? '';
     } finally {
       clearTimeout(timeout);
@@ -166,7 +191,7 @@ CRITICAL: Write ALL user-facing text (titles, descriptions, recommendations, sal
 Return ONLY a JSON object with this exact structure (no markdown, no code fences, pure JSON):
 {"seoScore": <number 0-100>,"issues": [{"category": "Performance|Content|Technical|UX","severity": "critical|warning|info","title": "string (French)","description": "string (French)","recommendation": "string (French)"}],"quickWins": [{"title": "string (French)","impact": "high|medium|low","effort": "easy|moderate|hard","description": "string (French)"}],"salesAngle": "string - one compelling sentence in French for an outreach email","summary": "string - 2-3 sentence executive summary in French"}`;
 
-    const raw = await this.callClaude(prompt);
+    const raw = await this.callClaude(prompt, retryTokenBudget(MAX_TOKENS_AUDIT, item.attempts));
     this.logger.debug(`Claude raw response (audit): ${raw.substring(0, 200)}`);
     // Une réponse inexploitable lève InvalidClaudeOutputError → le job passe en
     // échec et la file le retente avec backoff (workflows.scheduler.ts), au lieu
@@ -256,7 +281,7 @@ CRITICAL: Write the ENTIRE sequence (subject and all 4 emails) in FRENCH — the
 Return ONLY a JSON object (no markdown, no code fences):
 {"subject": "string (French)","firstMessage": "string - personalized cold email in French (150-200 words)","followUp1": "string - follow-up in French after 3 days (80-100 words)","followUp2": "string - follow-up in French after 7 days (60-80 words)","finalFollowUp": "string - final follow-up in French after 14 days (50-70 words)"}`;
 
-    const raw = await this.callClaude(prompt);
+    const raw = await this.callClaude(prompt, retryTokenBudget(MAX_TOKENS_MESSAGE, item.attempts));
     this.logger.debug(`Claude raw response (message): ${raw.substring(0, 200)}`);
     // Premier email vide ou JSON illisible → InvalidClaudeOutputError → retry
     // par la file plutôt qu'un message DONE sans contenu (voir claude-output.parser.ts).

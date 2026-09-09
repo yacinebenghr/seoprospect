@@ -29,6 +29,36 @@ export class InvalidClaudeOutputError extends Error {
   }
 }
 
+/**
+ * Réponse coupée par le plafond `max_tokens` : le JSON est incomplet par
+ * construction, inutile de tenter de le réparer. Distinguée de
+ * `InvalidClaudeOutputError` parce que la cause et le remède diffèrent — ici
+ * c'est un budget à revoir, pas un modèle qui a dévié du schéma.
+ */
+export class ClaudeResponseTruncatedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'ClaudeResponseTruncatedError';
+  }
+}
+
+/** Plafond dur : au-delà, une réponse anormalement longue est un symptôme, pas un budget à augmenter. */
+export const MAX_TOKEN_BUDGET = 8000;
+
+/**
+ * Budget de sortie pour une tentative donnée (`WorkflowQueue.attempts`, 0 au
+ * premier essai). Sans cette progression, un job tombé sur
+ * `ClaudeResponseTruncatedError` serait retenté à l'identique jusqu'à
+ * épuisement des tentatives : trois appels Claude payés pour trois échecs
+ * certains. Le budget double à chaque nouvelle tentative, ce qui ne coûte rien
+ * sur les réponses de taille normale (`max_tokens` est un plafond, la
+ * facturation porte sur les tokens réellement produits).
+ */
+export function retryTokenBudget(baseBudget: number, attempts: number): number {
+  const safeAttempts = Number.isFinite(attempts) ? Math.max(0, Math.floor(attempts)) : 0;
+  return Math.min(MAX_TOKEN_BUDGET, baseBudget * Math.pow(2, safeAttempts));
+}
+
 export interface NormalizedAuditResult {
   seoScore: number | null;
   issues: AuditIssue[];

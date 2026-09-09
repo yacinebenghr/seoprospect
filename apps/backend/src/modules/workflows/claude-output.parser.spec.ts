@@ -1,9 +1,11 @@
 import {
   DEFAULT_MESSAGE_SUBJECT,
   InvalidClaudeOutputError,
+  MAX_TOKEN_BUDGET,
   extractJsonObject,
   normalizeAuditResult,
   normalizeMessageResult,
+  retryTokenBudget,
 } from './claude-output.parser';
 
 /**
@@ -37,6 +39,28 @@ describe('extractJsonObject', () => {
     expect(extractJsonObject('[1, 2, 3]')).toBeNull();
     expect(extractJsonObject('"une chaîne"')).toBeNull();
     expect(extractJsonObject(null as unknown as string)).toBeNull();
+  });
+});
+
+describe('retryTokenBudget', () => {
+  it('utilise le budget de base à la première tentative', () => {
+    expect(retryTokenBudget(4000, 0)).toBe(4000);
+  });
+
+  it('double le budget à chaque nouvelle tentative — sinon un retry après troncature échoue à l’identique', () => {
+    expect(retryTokenBudget(3000, 1)).toBe(6000);
+    expect(retryTokenBudget(1000, 2)).toBe(4000);
+  });
+
+  it('ne dépasse jamais le plafond dur', () => {
+    expect(retryTokenBudget(4000, 5)).toBe(MAX_TOKEN_BUDGET);
+    expect(retryTokenBudget(MAX_TOKEN_BUDGET + 1000, 0)).toBe(MAX_TOKEN_BUDGET);
+  });
+
+  it('traite un compteur de tentatives absurde comme une première tentative', () => {
+    expect(retryTokenBudget(4000, -3)).toBe(4000);
+    expect(retryTokenBudget(4000, NaN)).toBe(4000);
+    expect(retryTokenBudget(4000, 1.9)).toBe(8000);
   });
 });
 
