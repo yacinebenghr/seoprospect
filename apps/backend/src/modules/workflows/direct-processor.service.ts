@@ -26,6 +26,10 @@ import { WorkflowQueue } from '@/database/entities/workflow-queue.entity';
 import { checkEmailDeliverability } from '@/common/utils/email-deliverability.util';
 import { EmailQuotaReservationService } from '@/modules/outreach/email-quota-reservation.service';
 import {
+  FOLLOW_UP_PIPELINE_NOTE,
+  FOLLOW_UP_PIPELINE_STATUS,
+} from '@/modules/followups/follow-up-pipeline-status';
+import {
   ClaudeResponseTruncatedError,
   extractJsonObject,
   retryTokenBudget,
@@ -532,6 +536,26 @@ Return ONLY a JSON object (no markdown, no code fences):
     followUp.status = FollowUpStatus.SENT;
     followUp.executedAt = new Date();
     await this.followUpRepo.save(followUp);
+
+    // Le pipeline avance ICI, et seulement ici — après un envoi réellement
+    // parti (même règle que l'email initial dans outreach.service.ts). Avant,
+    // c'était `FollowupsService.processFollowUp` qui l'avançait au moment de
+    // mettre le job en file : toutes les sorties SKIPPED/différées ci-dessus
+    // laissaient une carte en colonne "Relance 1"/"Relance 2" alors qu'aucun
+    // email n'était parti.
+    //
+    // Placé après le save de la relance : si cet appel échoue, la file retente
+    // le job, l'idempotence en tête de méthode voit `status !== SCHEDULED` et
+    // ressort sans réenvoyer d'email. Le pire cas est donc un lead resté en
+    // colonne "Envoyé" — visiblement en retard — jamais un double envoi.
+    // `updateStatus` ne fait pas régresser un lead sur une transition
+    // automatique : un prospect qui a répondu entre-temps reste en REPLIED.
+    await this.pipelineService.updateStatus(
+      leadId,
+      FOLLOW_UP_PIPELINE_STATUS[type],
+      TriggeredByEntity.WORKFLOW,
+      FOLLOW_UP_PIPELINE_NOTE[type],
+    );
 
     this.logger.log(`Follow-up ${type} sent for lead ${leadId} (${lead.companyName})`);
   }

@@ -7,13 +7,10 @@ import { OutreachEmail } from '@/database/entities/outreach-email.entity';
 import { User } from '@/database/entities/user.entity';
 import {
   FollowUpStatus,
-  FollowUpType,
   PipelineStatusEntity,
   QueueStatus,
   WorkflowType,
 } from '@/database/entities/enums';
-import { PipelineService } from '@/modules/pipeline/pipeline.service';
-import { TriggeredByEntity } from '@/database/entities/enums';
 import { getDayBoundaries } from '@/common/utils/timezone.util';
 
 const TERMINAL_STATUSES: PipelineStatusEntity[] = [
@@ -41,7 +38,6 @@ export class FollowupsService {
     @InjectRepository(WorkflowQueue) private readonly queueRepo: Repository<WorkflowQueue>,
     @InjectRepository(OutreachEmail) private readonly outreachRepo: Repository<OutreachEmail>,
     @InjectRepository(User) private readonly userRepo: Repository<User>,
-    private readonly pipelineService: PipelineService,
   ) {}
 
   /**
@@ -167,17 +163,17 @@ export class FollowupsService {
       throw err;
     }
 
-    const statusMap: Record<FollowUpType, PipelineStatusEntity> = {
-      [FollowUpType.FOLLOWUP_1]: PipelineStatusEntity.FOLLOWUP_1,
-      [FollowUpType.FOLLOWUP_2]: PipelineStatusEntity.FOLLOWUP_2,
-      [FollowUpType.FINAL]: PipelineStatusEntity.FOLLOWUP_2, // FINAL stays at FOLLOWUP_2 until reply moves it forward
-    };
-
-    await this.pipelineService.updateStatus(
-      followUp.leadId,
-      statusMap[followUp.type],
-      TriggeredByEntity.SYSTEM,
-    );
+    // Le pipeline n'avance PLUS ici. Cette méthode ne fait qu'empiler un job :
+    // le worker qui le traite (DirectProcessorService.processFollowUp) a au
+    // moins six sorties où l'email ne part jamais — lead sans email de contact,
+    // message introuvable, domaine sans MX, corps de relance vide, quota
+    // journalier atteint (relance simplement différée), échec SMTP/SendGrid
+    // retenté puis abandonné. Avancer la carte à "Relance 1"/"Relance 2" dès
+    // la mise en file affichait donc au commercial un lead relancé qui ne
+    // l'avait pas été, sans aucun signal de rattrapage : il ne le rappelle
+    // pas, et le lead meurt dans une colonne qui ment. C'est désormais l'envoi
+    // effectif qui fait avancer le pipeline, comme pour l'email initial
+    // (outreach.service.ts, updateStatus après markSent).
   }
 
   async cancelForLead(leadId: string): Promise<void> {
