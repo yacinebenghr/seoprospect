@@ -14,11 +14,21 @@ export class N8nClient {
 
   constructor(private readonly config: ConfigService<AppConfig>) {}
 
-  private getWebhookPath(type: WorkflowType): string {
-    const paths: Record<WorkflowType, string> = {
+  /**
+   * Chemin du webhook n8n pour ce type de workflow, ou `undefined` si son
+   * exécution n'est pas délégable à n8n.
+   *
+   * FOLLOWUP n'y figure PAS, délibérément (voir `N8N_DELEGABLE_TYPES` dans
+   * workflows.scheduler.ts pour le raisonnement complet). L'absence d'entrée
+   * ici est la garantie de bas niveau : même un futur appel direct à
+   * `dispatch(WorkflowType.FOLLOWUP, ...)` échouera bruyamment au lieu de
+   * partir vers un workflow n8n incapable d'envoyer la relance et qui ne rend
+   * jamais la main.
+   */
+  private getWebhookPath(type: WorkflowType): string | undefined {
+    const paths: Partial<Record<WorkflowType, string>> = {
       [WorkflowType.AUDIT]: '/webhook/audit-agent',
       [WorkflowType.MESSAGE]: '/webhook/message-agent',
-      [WorkflowType.FOLLOWUP]: '/webhook/followup-agent',
       [WorkflowType.SEND]: '/webhook/send-agent',
     };
     return paths[type];
@@ -33,7 +43,14 @@ export class N8nClient {
       throw new InternalServerErrorException('n8n not configured');
     }
 
-    const url = `${n8n.baseUrl}${this.getWebhookPath(type)}`;
+    const path = this.getWebhookPath(type);
+    if (!path) {
+      throw new InternalServerErrorException(
+        `Workflow ${type} n'est pas délégable à n8n (aucun webhook déclaré).`,
+      );
+    }
+
+    const url = `${n8n.baseUrl}${path}`;
 
     const response = await fetch(url, {
       method: 'POST',

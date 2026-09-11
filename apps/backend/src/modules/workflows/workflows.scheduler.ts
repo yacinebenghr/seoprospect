@@ -18,6 +18,56 @@ import {
   WorkflowType,
 } from '@/database/entities/enums';
 
+/**
+ * Types de workflow dont l'exécution peut être déléguée à n8n.
+ *
+ * FOLLOWUP en est exclu délibérément — c'est un correctif, pas une
+ * simplification.
+ *
+ * `processItem` marque l'item de file DONE dès que le POST vers n8n répond 200,
+ * c'est-à-dire sur l'INTENTION que n8n fasse le travail, pas sur le FAIT qu'il
+ * l'ait fait. Pour AUDIT et MESSAGE c'est tenable : le workflow n8n rappelle
+ * `/workflows/callback/{audit,message}` et c'est ce callback qui écrit l'état
+ * terminal. Pour FOLLOWUP, **ce callback n'existe pas** — ni côté backend
+ * (callback.controller.ts n'expose que audit/message/email-sent), ni côté n8n
+ * (followup-agent.json se terminait sur un POST vers `/outreach/send` sans
+ * jamais rappeler le backend). Conséquence : rien ne faisait jamais passer la
+ * relance de SCHEDULED à SENT, donc :
+ *   1. `FollowupsService.getDueFollowUps()` la retrouvait échue à chaque tick
+ *      (15 min) ; `hasLiveQueueJob()` ne bloque que sur un job PENDING/PROCESSING
+ *      et celui-ci était déjà DONE → ré-enqueue, indéfiniment, pour toujours ;
+ *   2. le job ré-enqueué repartait vers n8n, qui POSTait `{leadId, messageId}`
+ *      sur `/outreach/send` — l'endpoint de l'email INITIAL, protégé par
+ *      `JwtAuthGuard` (n8n n'envoie qu'un webhook secret → 401) et de toute
+ *      façon bloqué par la garde anti-doublon `alreadySent`. La relance
+ *      n'était donc jamais envoyée, et le texte de relance calculé par le
+ *      workflow était jeté ;
+ *   3. rien n'apparaissait dans l'UI : le Centre de relances affichait
+ *      « planifiée » à vie, le pipeline ne bougeait pas, aucune erreur nulle
+ *      part. Le pilier « Relances automatisées » du produit ne faisait
+ *      silencieusement rien dès que n8n répondait.
+ * Ce chemin n'est resté invisible que parce que `N8N_BASE_URL` vaut par défaut
+ * `http://localhost:5678` : le POST échoue en ECONNREFUSED et on retombe sur le
+ * worker interne. Le jour où n8n tourne pour de bon (il est dans
+ * infra/docker-compose.yml), la bascule est silencieuse et totale.
+ *
+ * Au-delà de ces trois bugs, déléguer FOLLOWUP est structurellement mauvais :
+ * `DirectProcessorService.processFollowUp` est le SEUL endroit du produit qui
+ * envoie un email à un prospect sans humain dans la boucle, et il porte toutes
+ * les protections accumulées session après session — idempotence
+ * (`status === SCHEDULED`), réservation de quota sous verrou, vérification MX,
+ * refus d'un corps vide, SMTP personnalisé de l'utilisateur, avancement du
+ * pipeline seulement après envoi réussi, DEAD → SKIPPED avec raison affichée.
+ * Le workflow n8n n'apportait aucune orchestration en échange (il ne faisait
+ * que rappeler le backend) : il ne faisait que contourner ces garde-fous. Un
+ * envoi automatisé ne doit pas avoir deux implémentations dont une sans filet.
+ */
+const N8N_DELEGABLE_TYPES: ReadonlySet<WorkflowType> = new Set([
+  WorkflowType.AUDIT,
+  WorkflowType.MESSAGE,
+  WorkflowType.SEND,
+]);
+
 @Injectable()
 export class WorkflowsScheduler implements OnModuleInit {
   private readonly logger = new Logger(WorkflowsScheduler.name);
@@ -88,17 +138,21 @@ export class WorkflowsScheduler implements OnModuleInit {
   }
 
   private async processItem(item: WorkflowQueue): Promise<void> {
-    // Try n8n first; fall back to direct processing if n8n is unavailable
-    try {
-      const executionId = await this.n8nClient.dispatch(item.workflowType, {
-        ...item.payload,
-        queueItemId: item.id,
-      });
-      await this.workflowsService.markDone(item.id);
-      this.logger.debug(`Dispatched ${item.workflowType} via n8n → executionId: ${executionId}`);
-      return;
-    } catch {
-      this.logger.debug(`n8n unavailable for ${item.workflowType} — falling back to direct processing`);
+    // Try n8n first; fall back to direct processing if n8n is unavailable.
+    // Les types non délégables (FOLLOWUP) sautent cette étape et vont droit au
+    // worker interne — voir N8N_DELEGABLE_TYPES.
+    if (N8N_DELEGABLE_TYPES.has(item.workflowType)) {
+      try {
+        const executionId = await this.n8nClient.dispatch(item.workflowType, {
+          ...item.payload,
+          queueItemId: item.id,
+        });
+        await this.workflowsService.markDone(item.id);
+        this.logger.debug(`Dispatched ${item.workflowType} via n8n → executionId: ${executionId}`);
+        return;
+      } catch {
+        this.logger.debug(`n8n unavailable for ${item.workflowType} — falling back to direct processing`);
+      }
     }
 
     // Direct processing (no n8n needed)

@@ -1,114 +1,19 @@
 {
   "id": "followup-agent",
-  "name": "Follow-up Agent",
-  "nodes": [
-    {
-      "id": "webhook-trigger",
-      "name": "Webhook Trigger",
-      "type": "n8n-nodes-base.webhook",
-      "typeVersion": 1,
-      "position": [200, 300],
-      "parameters": {
-        "httpMethod": "POST",
-        "path": "followup-agent",
-        "responseMode": "onReceived",
-        "responseData": "firstEntryJson"
-      }
-    },
-    {
-      "id": "get-lead",
-      "name": "Get Lead",
-      "type": "n8n-nodes-base.httpRequest",
-      "typeVersion": 4,
-      "position": [440, 300],
-      "parameters": {
-        "method": "GET",
-        "url": "={{ $env.BACKEND_URL || 'http://backend:4000' }}/leads/{{ $json.body.leadId }}",
-        "headers": {
-          "parameters": [
-            { "name": "x-webhook-secret", "value": "={{ $env.N8N_WEBHOOK_SECRET }}" }
-          ]
-        }
-      }
-    },
-    {
-      "id": "get-latest-message",
-      "name": "Get Latest Message",
-      "type": "n8n-nodes-base.httpRequest",
-      "typeVersion": 4,
-      "position": [680, 300],
-      "parameters": {
-        "method": "GET",
-        "url": "={{ $env.BACKEND_URL || 'http://backend:4000' }}/messages/{{ $node['webhook-trigger'].json.body.messageId }}",
-        "headers": {
-          "parameters": [
-            { "name": "x-webhook-secret", "value": "={{ $env.N8N_WEBHOOK_SECRET }}" }
-          ]
-        },
-        "options": {
-          "response": {
-            "response": {
-              "neverError": true
-            }
-          }
-        }
-      }
-    },
-    {
-      "id": "select-followup-text",
-      "name": "Select Follow-up Text",
-      "type": "n8n-nodes-base.code",
-      "typeVersion": 2,
-      "position": [920, 300],
-      "parameters": {
-        "jsCode": "const trigger = $node['webhook-trigger'].json.body;\nconst message = $node['get-latest-message'].json;\nconst lead = $node['get-lead'].json;\n\nconst type = trigger.type;\nlet body = '';\nlet subject = '';\n\nif (message && message.subject) {\n  subject = 'Re: ' + message.subject;\n  if (type === 'FOLLOWUP_1') body = message.followUp1;\n  else if (type === 'FOLLOWUP_2') body = message.followUp2;\n  else body = message.finalFollowUp;\n}\n\nreturn [{ json: {\n  leadId: trigger.leadId,\n  followUpId: trigger.followUpId,\n  contactEmail: lead.contactEmail,\n  subject: subject || 'Following up',\n  body: body || 'Just wanted to follow up on my previous email.',\n  type\n}}];"
-      }
-    },
-    {
-      "id": "send-via-backend",
-      "name": "Send via Backend Outreach",
-      "type": "n8n-nodes-base.httpRequest",
-      "typeVersion": 4,
-      "position": [1160, 300],
-      "parameters": {
-        "method": "POST",
-        "url": "={{ $env.BACKEND_URL || 'http://backend:4000' }}/outreach/send",
-        "headers": {
-          "parameters": [
-            { "name": "x-webhook-secret", "value": "={{ $env.N8N_WEBHOOK_SECRET }}" },
-            { "name": "content-type", "value": "application/json" }
-          ]
-        },
-        "body": {
-          "mode": "raw",
-          "rawParameter": "={{ JSON.stringify({ leadId: $json.leadId, messageId: $node['webhook-trigger'].json.body.messageId }) }}"
-        }
-      }
-    },
-    {
-      "id": "error-trigger",
-      "name": "Error Trigger",
-      "type": "n8n-nodes-base.errorTrigger",
-      "typeVersion": 1,
-      "position": [200, 520],
-      "parameters": {}
-    },
-    {
-      "id": "log-error",
-      "name": "Log Error",
-      "type": "n8n-nodes-base.noOp",
-      "typeVersion": 1,
-      "position": [440, 520],
-      "parameters": {}
-    }
-  ],
-  "connections": {
-    "webhook-trigger": { "main": [[{ "node": "get-lead", "type": "main", "index": 0 }]] },
-    "get-lead": { "main": [[{ "node": "get-latest-message", "type": "main", "index": 0 }]] },
-    "get-latest-message": { "main": [[{ "node": "select-followup-text", "type": "main", "index": 0 }]] },
-    "select-followup-text": { "main": [[{ "node": "send-via-backend", "type": "main", "index": 0 }]] },
-    "error-trigger": { "main": [[{ "node": "log-error", "type": "main", "index": 0 }]] }
+  "name": "Follow-up Agent (RETIRÉ — ne pas réactiver)",
+  "active": false,
+  "_deprecated": {
+    "date": "2026-09-11",
+    "raison": "Les relances ne sont plus délégables à n8n. Le backend les traite exclusivement en interne (DirectProcessorService.processFollowUp). Ce workflow n'est plus jamais appelé : WorkflowType.FOLLOWUP n'a plus de chemin de webhook déclaré dans apps/backend/src/modules/workflows/n8n.client.ts et est exclu de N8N_DELEGABLE_TYPES dans workflows.scheduler.ts.",
+    "pourquoi_il_etait_casse": [
+      "Il POSTait sur /outreach/send, l'endpoint de l'email INITIAL — protégé par JwtAuthGuard (n8n n'envoie qu'un webhook secret, donc 401) et de toute façon bloqué par la garde anti-doublon 'alreadySent'. La relance ne partait jamais, et le texte de relance calculé par le noeud 'Select Follow-up Text' était jeté.",
+      "Il ne rappelait aucun callback backend (contrairement à audit-agent et message-agent), donc rien ne faisait passer la relance de SCHEDULED à SENT.",
+      "Comme elle restait SCHEDULED et échue, le cron des relances la ré-enqueuait toutes les 15 minutes, indéfiniment, sans qu'aucune erreur n'apparaisse dans l'UI : le Centre de relances l'affichait 'planifiée' à vie."
+    ],
+    "ne_pas_recreer_sans": "Un envoi automatisé ne doit pas avoir deux implémentations. Le worker interne porte toutes les protections du produit (idempotence, réservation de quota sous verrou, vérification MX, refus d'un corps vide, SMTP personnalisé de l'utilisateur, avancement du pipeline après envoi réussi seulement, DEAD -> SKIPPED avec raison affichée). Un workflow n8n qui ne fait que rappeler le backend n'apporte aucune orchestration en échange de la perte de ces garde-fous. Fichier conservé (et non supprimé) uniquement parce que le montage de dev interdit unlink."
   },
+  "nodes": [],
+  "connections": {},
   "settings": {
     "executionOrder": "v1",
     "saveManualExecutions": true,
