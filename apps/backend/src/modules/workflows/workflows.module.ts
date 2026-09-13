@@ -15,6 +15,7 @@ import { WorkflowsScheduler } from './workflows.scheduler';
 import { N8nClient } from './n8n.client';
 import { CallbackController } from './callback.controller';
 import { DirectProcessorService } from './direct-processor.service';
+import { OrphanReaperService } from './orphan-reaper.service';
 
 @Module({
   imports: [
@@ -26,7 +27,13 @@ import { DirectProcessorService } from './direct-processor.service';
     OutreachModule,
   ],
   controllers: [CallbackController],
-  providers: [WorkflowsService, WorkflowsScheduler, N8nClient, DirectProcessorService],
+  providers: [
+    WorkflowsService,
+    WorkflowsScheduler,
+    N8nClient,
+    DirectProcessorService,
+    OrphanReaperService,
+  ],
   exports: [WorkflowsService, N8nClient],
 })
 export class WorkflowsModule {}
