@@ -6,7 +6,8 @@
     "build": "turbo build",
     "lint": "turbo lint",
     "test": "turbo test",
-    "migrate": "bash infra/scripts/migrate.sh"
+    "migrate": "bash infra/scripts/migrate.sh",
+    "test:migrate": "bash infra/scripts/migrate.test.sh"
   },
   "devDependencies": {
     "turbo": "^2.0.0"
