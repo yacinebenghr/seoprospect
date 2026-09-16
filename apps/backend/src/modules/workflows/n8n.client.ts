@@ -29,7 +29,6 @@ export class N8nClient {
     const paths: Partial<Record<WorkflowType, string>> = {
       [WorkflowType.AUDIT]: '/webhook/audit-agent',
       [WorkflowType.MESSAGE]: '/webhook/message-agent',
-      [WorkflowType.SEND]: '/webhook/send-agent',
     };
     return paths[type];
   }

@@ -39,11 +39,20 @@ export enum MessageStatusEntity {
   FAILED = 'FAILED',
 }
 
+/**
+ * SEND a été retiré le 16/09/2026 (migration V28). Il n'a jamais été enqueué
+ * par aucun code : `WorkflowsService.enqueue` n'est appelé qu'avec AUDIT,
+ * MESSAGE ou FOLLOWUP. Le workflow n8n correspondant envoyait un email
+ * directement via SendGrid, hors de `OutreachService.sendEmail` — donc sans
+ * réservation de quota, sans vérification MX, sans SMTP personnalisé de
+ * l'utilisateur et sans la garde anti-doublon `alreadySent`. Même raisonnement
+ * que le retrait de FOLLOWUP le 11/09 : un envoi d'email ne doit pas avoir
+ * deux implémentations dont une sans filet.
+ */
 export enum WorkflowType {
   AUDIT = 'AUDIT',
   MESSAGE = 'MESSAGE',
   FOLLOWUP = 'FOLLOWUP',
-  SEND = 'SEND',
 }
 
 export enum QueueStatus {

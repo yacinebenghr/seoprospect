@@ -43,7 +43,6 @@ describe('N8nClient.dispatch', () => {
   it.each([
     [WorkflowType.AUDIT, '/webhook/audit-agent'],
     [WorkflowType.MESSAGE, '/webhook/message-agent'],
-    [WorkflowType.SEND, '/webhook/send-agent'],
   ])('dispatche %s sur %s', async (type, path) => {
     mockedFetch.mockResolvedValue({
       ok: true,
@@ -54,6 +53,19 @@ describe('N8nClient.dispatch', () => {
     expect(mockedFetch).toHaveBeenCalledWith(
       `http://n8n:5678${path}`,
       expect.objectContaining({ method: 'POST' }),
+    );
+  });
+
+  // Garde d'exhaustivité : un nouveau WorkflowType doit être tranché
+  // explicitement — soit on lui déclare un webhook, soit on l'ajoute ici comme
+  // délibérément non délégable. Sans ce test, un type ajouté sans chemin de
+  // webhook ne se manifesterait qu'au premier dispatch en production.
+  it('tranche explicitement le sort de chaque WorkflowType', () => {
+    const NON_DELEGABLE: readonly WorkflowType[] = [WorkflowType.FOLLOWUP];
+    const DELEGABLE: readonly WorkflowType[] = [WorkflowType.AUDIT, WorkflowType.MESSAGE];
+
+    expect([...NON_DELEGABLE, ...DELEGABLE].sort()).toEqual(
+      Object.values(WorkflowType).sort(),
     );
   });
 });

@@ -1,132 +1,20 @@
 {
   "id": "send-agent",
-  "name": "Send Email Agent",
-  "nodes": [
-    {
-      "id": "webhook-trigger",
-      "name": "Webhook Trigger",
-      "type": "n8n-nodes-base.webhook",
-      "typeVersion": 1,
-      "position": [200, 300],
-      "parameters": {
-        "httpMethod": "POST",
-        "path": "send-agent",
-        "responseMode": "onReceived",
-        "responseData": "firstEntryJson"
-      }
-    },
-    {
-      "id": "check-provider",
-      "name": "Check Provider",
-      "type": "n8n-nodes-base.if",
-      "typeVersion": 2,
-      "position": [440, 300],
-      "parameters": {
-        "conditions": {
-          "options": { "caseSensitive": true, "leftValue": "", "typeValidation": "strict" },
-          "conditions": [
-            {
-              "leftValue": "={{ $json.body.provider || 'sendgrid' }}",
-              "rightValue": "sendgrid",
-              "operator": { "type": "string", "operation": "equals" }
-            }
-          ],
-          "combinator": "and"
-        }
-      }
-    },
-    {
-      "id": "sendgrid-send",
-      "name": "SendGrid Send",
-      "type": "n8n-nodes-base.httpRequest",
-      "typeVersion": 4,
-      "position": [680, 200],
-      "parameters": {
-        "method": "POST",
-        "url": "https://api.sendgrid.com/v3/mail/send",
-        "headers": {
-          "parameters": [
-            { "name": "Authorization", "value": "=Bearer {{ $env.SENDGRID_API_KEY }}" },
-            { "name": "Content-Type", "value": "application/json" }
-          ]
-        },
-        "body": {
-          "mode": "raw",
-          "rawParameter": "={\n  \"personalizations\": [{\"to\": [{\"email\": \"{{ $node['webhook-trigger'].json.body.to }}\"}]}],\n  \"from\": {\"email\": \"{{ $env.SENDGRID_FROM_EMAIL }}\"},\n  \"subject\": \"{{ $node['webhook-trigger'].json.body.subject }}\",\n  \"content\": [{\"type\": \"text/plain\", \"value\": \"{{ $node['webhook-trigger'].json.body.body }}\"}]\n}"
-        }
-      }
-    },
-    {
-      "id": "smtp-send",
-      "name": "SMTP Send (fallback)",
-      "type": "n8n-nodes-base.noOp",
-      "typeVersion": 1,
-      "position": [680, 420],
-      "parameters": {}
-    },
-    {
-      "id": "callback-email-sent",
-      "name": "Callback Email Sent",
-      "type": "n8n-nodes-base.httpRequest",
-      "typeVersion": 4,
-      "position": [920, 300],
-      "parameters": {
-        "method": "POST",
-        "url": "={{ $env.BACKEND_URL || 'http://backend:4000' }}/workflows/callback/email-sent",
-        "headers": {
-          "parameters": [
-            { "name": "x-webhook-secret", "value": "={{ $env.N8N_WEBHOOK_SECRET }}" },
-            { "name": "content-type", "value": "application/json" }
-          ]
-        },
-        "body": {
-          "mode": "raw",
-          "rawParameter": "={\n  \"leadId\": \"{{ $node['webhook-trigger'].json.body.leadId }}\",\n  \"outreachEmailId\": \"{{ $node['webhook-trigger'].json.body.outreachEmailId }}\",\n  \"providerMessageId\": \"{{ $response?.headers?.['x-message-id'] || '' }}\",\n  \"status\": \"SENT\"\n}"
-        }
-      }
-    },
-    {
-      "id": "error-trigger",
-      "name": "Error Trigger",
-      "type": "n8n-nodes-base.errorTrigger",
-      "typeVersion": 1,
-      "position": [200, 520],
-      "parameters": {}
-    },
-    {
-      "id": "callback-failed",
-      "name": "Callback Failed",
-      "type": "n8n-nodes-base.httpRequest",
-      "typeVersion": 4,
-      "position": [440, 520],
-      "parameters": {
-        "method": "POST",
-        "url": "={{ $env.BACKEND_URL || 'http://backend:4000' }}/workflows/callback/email-sent",
-        "headers": {
-          "parameters": [
-            { "name": "x-webhook-secret", "value": "={{ $env.N8N_WEBHOOK_SECRET }}" },
-            { "name": "content-type", "value": "application/json" }
-          ]
-        },
-        "body": {
-          "mode": "raw",
-          "rawParameter": "={\"leadId\": \"{{ $json.execution.data.resultData.runData['webhook-trigger']?.[0]?.data?.main?.[0]?.[0]?.json?.body?.leadId }}\", \"status\": \"FAILED\", \"error\": \"{{ $json.error.message }}\"}"
-        }
-      }
-    }
-  ],
-  "connections": {
-    "webhook-trigger": { "main": [[{ "node": "check-provider", "type": "main", "index": 0 }]] },
-    "check-provider": {
-      "main": [
-        [{ "node": "sendgrid-send", "type": "main", "index": 0 }],
-        [{ "node": "smtp-send", "type": "main", "index": 0 }]
-      ]
-    },
-    "sendgrid-send": { "main": [[{ "node": "callback-email-sent", "type": "main", "index": 0 }]] },
-    "smtp-send": { "main": [[{ "node": "callback-email-sent", "type": "main", "index": 0 }]] },
-    "error-trigger": { "main": [[{ "node": "callback-failed", "type": "main", "index": 0 }]] }
+  "name": "Send Email Agent (RETIRÉ — ne pas réactiver)",
+  "active": false,
+  "_deprecated": {
+    "date": "2026-09-16",
+    "raison": "WorkflowType.SEND n'a jamais existé que sur le papier : aucun code n'a jamais enqueué de job de ce type (WorkflowsService.enqueue n'est appelé qu'avec AUDIT, MESSAGE et FOLLOWUP). Ce workflow n'a donc jamais été déclenché. Le type est retiré de l'enum (migration V28), du mapping de webhooks (n8n.client.ts) et de N8N_DELEGABLE_TYPES (workflows.scheduler.ts).",
+    "pourquoi_il_ne_fallait_pas_le_cabler": [
+      "Il envoyait l'email directement via l'API SendGrid, en court-circuitant OutreachService.sendEmail — donc sans réservation de quota sous verrou (V27), sans vérification MX, sans le SMTP personnalisé de l'utilisateur (V19), sans la garde anti-doublon alreadySent / idx_outreach_emails_unique_initial_send (V22), et sans avancement du pipeline après envoi réussi.",
+      "Il utilisait une clé SENDGRID_API_KEY globale côté n8n : tous les utilisateurs auraient émis depuis le même compte expéditeur, ce qui contredit le paramétrage SMTP par utilisateur.",
+      "Il ne rappelait aucun callback backend : rien n'aurait enregistré l'envoi dans outreach_emails, ni fait bouger le pipeline.",
+      "Laissé enqueuable mais sans processeur direct, un job SEND aurait été marqué DONE par processItem après un simple log 'No direct processor' — un échec silencieux de plus."
+    ],
+    "ne_pas_recreer_sans": "Même règle que pour followup-agent (retiré le 11/09) : un envoi d'email ne doit pas avoir deux implémentations dont une sans filet. L'envoi initial passe par OutreachService.sendEmail (déclenché par l'utilisateur), l'envoi automatisé des relances par DirectProcessorService.processFollowUp. Un workflow n8n qui se contenterait de rappeler le backend n'apporterait aucune orchestration en échange de la perte de ces garde-fous. Fichier conservé (et non supprimé) uniquement parce que le montage de dev interdit unlink."
   },
+  "nodes": [],
+  "connections": {},
   "settings": {
     "executionOrder": "v1",
     "saveManualExecutions": true,

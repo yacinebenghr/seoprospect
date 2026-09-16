@@ -65,7 +65,6 @@ import {
 const N8N_DELEGABLE_TYPES: ReadonlySet<WorkflowType> = new Set([
   WorkflowType.AUDIT,
   WorkflowType.MESSAGE,
-  WorkflowType.SEND,
 ]);
 
 @Injectable()
