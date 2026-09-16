@@ -166,15 +166,24 @@ export class OrphanReaperService {
    * (littéraux appelés depuis ce fichier uniquement) ; tout le reste est
    * paramétré.
    *
-   * Les `::text` sur les statuts sont obligatoires, pas cosmétiques :
-   * `audits.status` et `workflow_queue.status` sont de vrais types ENUM
-   * Postgres (`audit_status`, `queue_status`, cf. migrations V04/V05), et
-   * node-postgres envoie un tableau de chaînes — sans le cast, Postgres cherche
-   * un opérateur `audit_status = text` qui n'existe pas et la requête échoue à
-   * l'exécution. Le cast fait perdre l'usage de l'index sur `status`, ce qui est
-   * sans conséquence ici : le cron tourne toutes les 5 min sur des volumes par
-   * lead, et le NOT EXISTS sur `payload->>'...'` n'est de toute façon pas
-   * indexable en l'état.
+   * Les `::text` sur les statuts : `audits.status` et `workflow_queue.status`
+   * sont de vrais types ENUM Postgres (`audit_status`, `queue_status`, cf.
+   * migrations V04/V05) et node-postgres envoie un tableau de chaînes.
+   *
+   * CORRECTION 16/09 — le commentaire précédent affirmait que ces casts étaient
+   * « obligatoires » et que la requête échouerait sans eux. C'est faux, et ça
+   * n'avait jamais été exécuté : requête vérifiée contre un vrai Postgres, les
+   * deux formes passent. Postgres résout le paramètre non typé en
+   * `audit_status[]` tout seul. Les casts sont conservés parce qu'ils rendent
+   * explicite le fait qu'on compare à des chaînes venant du code TS, mais ils
+   * ne sont pas load-bearing : les retirer ne casserait rien (et redonnerait
+   * l'usage de l'index sur `status`). Ne pas les restaurer « pour éviter une
+   * erreur » ailleurs sans avoir constaté l'erreur.
+   *
+   * Le cast fait perdre l'usage de l'index sur `status`, ce qui est sans
+   * conséquence ici : le cron tourne toutes les 5 min sur des volumes par lead,
+   * et le NOT EXISTS sur `payload->>'...'` n'est de toute façon pas indexable
+   * en l'état.
    */
   private async findOrphans(
     table: 'audits' | 'messages',
