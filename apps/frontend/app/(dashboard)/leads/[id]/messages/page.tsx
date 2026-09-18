@@ -533,9 +533,12 @@ export default function MessagesPage() {
             <div className="flex items-center gap-2 flex-wrap">
               <CardTitle className="text-sm">Messages générés</CardTitle>
               <Badge variant="outline" className="text-xs">{TONE_LABELS[message.tone] ?? message.tone}</Badge>
-              {message.createdAt && (
+              {/* `createdAt` n'existe pas sur Message (l'entité n'a qu'un
+                  `@CreateDateColumn` nommé generatedAt) : la condition était
+                  donc toujours fausse et cette date n'a jamais été affichée. */}
+              {message.generatedAt && (
                 <span className="text-[10px] text-muted-foreground">
-                  Générés le {new Date(message.createdAt).toLocaleDateString('fr-FR', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })}
+                  Générés le {new Date(message.generatedAt).toLocaleDateString('fr-FR', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })}
                 </span>
               )}
             </div>
