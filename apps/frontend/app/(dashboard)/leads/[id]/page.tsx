@@ -8,7 +8,7 @@ import { useLead, useUpdateLead } from '@/hooks/useLeads';
 import { useRunAudit } from '@/hooks/useAudit';
 import { useUpdatePipelineStatus } from '@/hooks/usePipeline';
 import api from '@/lib/api';
-import { Audit, Message, PipelineEvent } from '@seoprospect/shared';
+import { Audit, LeadSource, Message, PipelineEvent } from '@seoprospect/shared';
 
 interface ActivityLog {
   id: string;
@@ -39,6 +39,22 @@ const PIPELINE_STATUS_OPTIONS: { value: string; label: string }[] = [
   { value: 'WON', label: 'Gagné ✓' },
   { value: 'LOST', label: 'Perdu ✗' },
 ];
+
+/**
+ * Libellés FR des sources de lead. Typé `Record<LeadSource, string>` à dessein :
+ * la carte précédente était un objet littéral anonyme avec des clés qui
+ * n'existaient pas dans l'enum (`DISCOVERY` avant V29, et `CSV` au lieu de
+ * `CSV_IMPORT`), si bien qu'un lead importé par CSV affichait la chaîne brute
+ * « CSV_IMPORT » — masqué par le `?? lead.source`. Avec ce typage, oublier une
+ * valeur d'enum devient une erreur de compilation, pas un libellé cru en prod.
+ */
+const SOURCE_LABELS: Record<LeadSource, string> = {
+  [LeadSource.MANUAL]: 'Manuel',
+  [LeadSource.CSV_IMPORT]: 'Import CSV',
+  [LeadSource.EXTENSION]: 'Extension',
+  [LeadSource.API]: 'API',
+  [LeadSource.DISCOVERY]: 'Découverte',
+};
 
 const TAG_COLORS: { value: string; label: string; className: string }[] = [
   { value: 'gray',   label: 'gris',   className: 'bg-gray-100 text-gray-700' },
@@ -169,6 +185,28 @@ export default function LeadDetailPage() {
       return status === 'PENDING' || status === 'IN_PROGRESS' ? 3000 : false;
     },
   });
+
+  // Un audit PENDING/IN_PROGRESS interdit d'en lancer un second (garde serveur
+  // + idx_audits_unique_active_per_lead, V26). Un audit FAILED, lui, ne bloque
+  // rien : l'index est partiel sur PENDING/IN_PROGRESS, donc la relance est un
+  // simple POST /audits/run de plus. D'où un seul état "occupé" partagé par
+  // tous les points de lancement de la page.
+  const auditRunning = latestAudit?.status === 'PENDING' || latestAudit?.status === 'IN_PROGRESS';
+  const auditBusy = auditPending || auditRunning;
+
+  // Point de lancement unique : le bouton d'action et le bouton "Relancer" de
+  // la carte d'échec doivent se comporter à l'identique (mêmes toasts, mêmes
+  // invalidations de cache). Deux copies divergeraient à la première retouche.
+  const launchAudit = () =>
+    runAudit(
+      { leadId: id },
+      {
+        onSuccess: () => toast({ title: 'Audit lancé', description: 'L\'analyse SEO est en cours (30–60s)' }),
+        onError: (err: unknown) => {
+          toast({ title: 'Erreur', description: serverMessage(err, 'Impossible de lancer l\'audit. Réessayez.'), variant: 'destructive' });
+        },
+      },
+    );
 
   const { data: messagesForDetail } = useQuery({
     queryKey: ['latest-message-detail', id],
@@ -533,12 +571,7 @@ export default function LeadDetailPage() {
                     <Zap className="h-3.5 w-3.5 text-muted-foreground mt-0.5 shrink-0" />
                     <div>
                       <p className="text-muted-foreground text-xs">Source</p>
-                      <p className="font-medium">{{
-                        MANUAL: 'Manuel',
-                        DISCOVERY: 'Découverte',
-                        CSV: 'Import CSV',
-                        API: 'API',
-                      }[lead.source] ?? lead.source}</p>
+                      <p className="font-medium">{SOURCE_LABELS[lead.source] ?? lead.source}</p>
                     </div>
                   </div>
                 </div>
@@ -657,29 +690,14 @@ export default function LeadDetailPage() {
 
           {/* Actions */}
           <div className="flex gap-3 flex-wrap">
-            {(() => {
-              const auditRunning = latestAudit?.status === 'PENDING' || latestAudit?.status === 'IN_PROGRESS';
-              return (
-                <Button
-                  onClick={() =>
-                    runAudit(
-                      { leadId: id },
-                      {
-                        onSuccess: () => toast({ title: 'Audit lancé', description: 'L\'analyse SEO est en cours (30–60s)' }),
-                        onError: (err: unknown) => {
-                          toast({ title: 'Erreur', description: serverMessage(err, 'Impossible de lancer l\'audit. Réessayez.'), variant: 'destructive' });
-                        },
-                      },
-                    )
-                  }
-                  disabled={auditPending || auditRunning}
-                  variant="outline"
-                >
-                  <BarChart2 className="h-4 w-4 mr-2" />
-                  {auditPending || auditRunning ? 'Audit en cours...' : 'Lancer un audit SEO'}
-                </Button>
-              );
-            })()}
+            <Button onClick={launchAudit} disabled={auditBusy} variant="outline">
+              <BarChart2 className="h-4 w-4 mr-2" />
+              {auditBusy
+                ? 'Audit en cours...'
+                : latestAudit?.status === 'FAILED'
+                  ? 'Relancer l\'audit SEO'
+                  : 'Lancer un audit SEO'}
+            </Button>
             <Link href={`/leads/${id}/messages`}>
               <Button variant="outline">
                 <MessageSquare className="h-4 w-4 mr-2" />
@@ -898,7 +916,26 @@ export default function LeadDetailPage() {
                   </div>
                 )}
                 {latestAudit.status === 'FAILED' && (
-                  <p className="text-xs text-red-700 mb-3">L'audit a échoué. Cliquez sur "Lancer un audit SEO" pour réessayer.</p>
+                  <>
+                    {/* La cause exacte (site injoignable, domaine expiré, quota
+                        PageSpeed…) décide si relancer a la moindre chance
+                        d'aboutir : la masquer derrière un "L'audit a échoué"
+                        générique oblige l'utilisateur à retenter à l'aveugle,
+                        en consommant son quota journalier à chaque essai. Même
+                        traitement que la carte "Dernier message". */}
+                    <p className="text-xs text-red-700 mb-3 line-clamp-3" title={latestAudit.lastError ?? undefined}>
+                      {latestAudit.lastError ?? "Le site n'était pas accessible ou une erreur est survenue."}
+                    </p>
+                    <Button
+                      size="sm"
+                      className="w-full text-xs"
+                      onClick={launchAudit}
+                      disabled={auditBusy}
+                    >
+                      <RefreshCw className={`h-3.5 w-3.5 mr-1.5 ${auditBusy ? 'animate-spin' : ''}`} />
+                      {auditBusy ? 'Lancement…' : 'Relancer l\'audit'}
+                    </Button>
+                  </>
                 )}
                 {latestAudit.status === 'DONE' && latestAudit.summary && (
                   <p className="text-xs text-muted-foreground line-clamp-3 mb-3">{latestAudit.summary}</p>
@@ -952,7 +989,7 @@ export default function LeadDetailPage() {
                   )}
                   {msgStatus === 'FAILED' && (
                     <p className="text-xs text-red-700 mb-3">
-                      {(latestMessage as unknown as { lastError?: string }).lastError ?? 'La génération a échoué.'}
+                      {latestMessage.lastError ?? 'La génération a échoué.'}
                     </p>
                   )}
                   <Link href={`/leads/${id}/messages`}>
