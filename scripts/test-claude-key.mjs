@@ -11,15 +11,30 @@ import { fileURLToPath } from 'node:url';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
-// Lecture de apps/backend/.env (même fichier que le backend NestJS)
-const envPath = resolve(root, 'apps/backend/.env');
+// Le .env unique du monorepo est à la RACINE, pas dans apps/backend — c'est
+// aussi ce que fait ConfigModule (voir le commentaire de app.module.ts sur
+// envFilePath). Ce script cherchait auparavant apps/backend/.env, qui n'existe
+// pas : il tombait donc systématiquement sur process.env.CLAUDE_API_KEY, vide
+// dans un shell ordinaire, et s'arrêtait sur « aucune clé trouvée » alors que
+// la clé était bien présente à la racine.
+const cheminsEnv = [resolve(root, '.env'), resolve(root, 'apps/backend/.env')];
 let apiKey = process.env.CLAUDE_API_KEY ?? '';
-try {
-  const env = readFileSync(envPath, 'utf8');
-  const line = env.split('\n').find((l) => l.startsWith('CLAUDE_API_KEY='));
-  if (line) apiKey = line.slice('CLAUDE_API_KEY='.length).trim();
-} catch {
-  console.log(`⚠️  ${envPath} introuvable — utilisation de process.env.CLAUDE_API_KEY`);
+let envTrouve = null;
+for (const chemin of cheminsEnv) {
+  try {
+    const env = readFileSync(chemin, 'utf8');
+    const line = env.split('\n').find((l) => l.startsWith('CLAUDE_API_KEY='));
+    if (line) {
+      apiKey = line.slice('CLAUDE_API_KEY='.length).trim();
+      envTrouve = chemin;
+      break;
+    }
+  } catch {
+    /* fichier absent — on essaie le suivant */
+  }
+}
+if (!envTrouve) {
+  console.log(`⚠️  Aucun .env contenant CLAUDE_API_KEY (cherché : ${cheminsEnv.join(', ')}) — utilisation de process.env.CLAUDE_API_KEY`);
 }
 
 if (!apiKey) {

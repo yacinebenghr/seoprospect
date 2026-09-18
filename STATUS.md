@@ -212,6 +212,57 @@ PipelineStatus, Tone, MessageStatus, TriggeredBy) sont alignés avec le backend,
 et `source: 'DISCOVERY'` était le **seul** littéral majuscule envoyé à l'API
 depuis le front. Le risque était ponctuel, pas systémique.
 
+## Première exécution réelle du produit (18/09) — résultats
+
+Tentative de faire tourner le produit pour de vrai dans le sandbox. Ce qui a
+marché, et ce qui a buté :
+
+✅ **Chaîne V01→V29 appliquée pour de bon**, avec le vrai `migrate.sh`, contre
+un Postgres réel (shim `psql` sur le driver `pg`, cf. « Bloqué sur »).
+✅ **Le chemin baseline est validé en conditions réelles** — le point n°1 en
+attente depuis le 16/09 est CLOS. Protocole : une base pré-registre a été
+simulée (V01→V27 appliquées sans registre), puis le runner a correctement
+marqué V01→V27 en baseline, exécuté uniquement V28 et V29, abouti à 29 lignes
+de registre, `DISCOVERY` présent, `SEND` absent — et le second run saute les
+29 fichiers. Le runner à registre est sûr sur une base ayant un historique.
+✅ **Le contexte Nest démarre** et TypeORM mappe les 14 entités sur le schéma
+réel — sans `AuthModule` (voir ci-dessous). `DirectProcessorService` a
+réellement tourné : récupération de la page du prospect, nettoyage du HTML.
+✅ **Le contenu de page est tronqué à 3 000 caractères** avant l'envoi à
+Claude (`direct-processor.service.ts:148`) : le coût par audit est borné et ne
+dépend pas du poids de la page. Bon point pour l'économie unitaire.
+
+❌ **`bcrypt` est incompilable dans ce sandbox → l'API HTTP ne démarre pas.**
+Le `--ignore-scripts` imposé par le mount FUSE empêche la compilation du module
+natif, et `npm rebuild --build-from-source` échoue car node-gyp doit
+télécharger les en-têtes Node depuis nodejs.org, bloqué par le proxy. **Toute
+session future qui veut lancer l'API se heurtera à ça** : passer par un
+contexte Nest applicatif sans `AuthModule` (`NestFactory.createApplicationContext`)
+est le contournement qui fonctionne — voir `apps/backend/run-audit.js` (non
+versionné, à réécrire).
+❌ **`api.anthropic.com` est bloqué par le proxy du sandbox.** Vérifié
+soigneusement pour ne pas accuser la clé à tort : la clé du `.env` ET une clé
+volontairement invalide renvoient le MÊME 401 en `text/plain`, sans en-tête
+`request-id` ni en-tête Anthropic — une vraie erreur d'authentification de
+l'API renvoie du JSON. **La clé de Yacine n'est donc ni validée ni invalidée
+ici.** Conséquence : la sortie IA reste invisible, c'est le trou n°1 du projet.
+❌ PageSpeed (`googleapis.com`) et SendGrid bloqués eux aussi. Seuls
+`github.com` et `anthropic.com` sont joignables.
+
+**Deux pièges réseau résolus, à réutiliser** : `fetch()` de Node n'honore pas
+`HTTP(S)_PROXY` (il faut un `ProxyAgent` undici avec un token Basic construit
+depuis les identifiants de l'URL), et le proxy fait du MITM TLS (il faut
+`NODE_EXTRA_CA_CERTS=/etc/ssl/certs/ca-certificates.crt`). Sans les deux, tout
+appel sortant échoue en « fetch failed » trompeur.
+
+**Livré pour Yacine** : `scripts/essai-bout-en-bout.mjs`, qui exerce le vrai
+parcours HTTP (inscription → lead → audit → message) contre un backend qui
+tourne et affiche la sortie brute de Claude. Aucun envoi d'email. C'est ce qui
+transforme « une demi-journée de mise en route » en une commande.
+Au passage, `scripts/test-claude-key.mjs` cherchait le `.env` dans
+`apps/backend/` où il n'existe pas : il n'a donc **jamais** pu trouver la clé
+et s'arrêtait toujours sur « aucune clé trouvée ». Corrigé (racine d'abord).
+
 ## Prochaine étape logique
 
 1. **⚑ DÉCISION DE YACINE (18/09) : désinscription + conformité.** C'est la
@@ -228,10 +279,10 @@ depuis le front. Le risque était ponctuel, pas systémique.
      et c'est la conformité du client qui tombe) ;
    - puis pages légales scaffoldées avec placeholders à remplir par Yacine
      (dénomination, SIRET, adresse, hébergeur).
-2. **Appliquer V28 et V29 sur la base de dev réelle** (`pnpm migrate` avec
-   `infra/docker-compose.yml`). Toujours pas fait : c'est le premier contact
-   du runner à registre (2b7c8e8) avec une base ayant un historique. Le chemin
-   baseline doit marquer V01→V27 puis n'exécuter que V28 et V29.
+2. ~~Valider le chemin baseline du runner de migrations~~ — **FAIT le 18/09**
+   contre un vrai Postgres (voir la section ci-dessus). Reste à l'appliquer
+   sur la base de dev de Yacine (`pnpm migrate`), mais le comportement du
+   runner n'est plus une inconnue.
 3. **Tests HTTP de bout en bout** — désormais possibles : un vrai Postgres est
    disponible dans le sandbox (voir « Bloqué sur »). Monter l'app Nest
    complète avec supertest sur une base réelle et exercer inscription →
