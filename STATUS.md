@@ -178,27 +178,87 @@ avant le backend.
 Effet de bord accepté : des fichiers `.git/**/*.stale-*` s'accumulent (non
 supprimables, invisibles de git, inoffensifs).
 
+## Audit produit du 18/09 (demandé par Yacine — constats à NE PAS redécouvrir)
+
+Revue de l'état du produit du point de vue « peut-on facturer ? », vérifiée
+dans le code et non d'après les docs du projet. Ce qui en ressort :
+
+- **Aucun mécanisme de désinscription nulle part** (0 occurrence dans tout le
+  code). Pour un produit de prospection à froid, c'est à la fois un risque
+  réglementaire et un tueur de délivrabilité : sans lien de désinscription ni
+  en-tête `List-Unsubscribe`, les envois des clients partent en spam et
+  brûlent leur domaine. **C'est le bloqueur n°1 avant toute facturation.**
+- **Aucune page légale** (mentions légales, CGV, confidentialité).
+- **Aucune vérification d'email à l'inscription.**
+- **Aucun test au niveau HTTP** — les 146 tests sont tous sous le contrôleur.
+  C'est l'explication structurelle du bug DISCOVERY : rien ne poste jamais sur
+  une route, donc un DTO qui refuse une charge utile valide du front est
+  invisible. `billing` (572 lignes) et `auth` (356 lignes) ont zéro test.
+- **Le CI ne construit pas le frontend** (lint + test seulement) — d'où les 4
+  erreurs de typage restées à HEAD.
+- **Ni cache de prompt ni Batch API** dans les appels Claude, contrairement à
+  ce que l'économie unitaire annoncée suppose. L'appel est un simple message
+  `user` sans bloc `system` : le cache n'est même pas structurellement
+  possible sans refactoring. Le coût réel n'a jamais été mesuré.
+- **`.env` : `SENDGRID_FROM_EMAIL` est vide**, or `MailerService.isConfigured()`
+  exige la clé ET l'expéditeur → **l'envoi d'email est désactivé en l'état**.
+  `PAGESPEED_API_KEY` vide, `GOOGLE_PLACES_API_KEY` absent, Stripe en `sk_test`.
+- **Rien n'indique que le produit ait jamais tourné de bout en bout.** C'est le
+  risque de fond : chaque nuit ajoute du code jamais exécuté.
+
+✅ **Déjà vérifié, ne pas refaire** : la chasse aux autres divergences de la
+famille DISCOVERY est **close**. Les 6 enums partagés (AuditStatus, LeadSource,
+PipelineStatus, Tone, MessageStatus, TriggeredBy) sont alignés avec le backend,
+et `source: 'DISCOVERY'` était le **seul** littéral majuscule envoyé à l'API
+depuis le front. Le risque était ponctuel, pas systémique.
+
 ## Prochaine étape logique
 
-1. **Appliquer V28 et V29 sur la base de dev réelle** (`pnpm migrate` avec
+1. **⚑ DÉCISION DE YACINE (18/09) : désinscription + conformité.** C'est la
+   priorité explicite de la prochaine session, avant tout le reste de cette
+   liste. Périmètre, entièrement faisable sans aucune clé API :
+   - token de désinscription par destinataire, lien en pied de chaque email
+     (initial ET relances) et en-tête `List-Unsubscribe` ;
+   - page publique de désinscription (pas d'authentification, un seul clic) ;
+   - **blocage effectif** : une adresse désinscrite ne doit plus jamais
+     recevoir ni envoi initial ni relance — la garde doit vivre dans
+     `OutreachService.sendEmail`, point de passage unique des envois, pas dans
+     l'appelant ; et les relances SCHEDULED existantes doivent être annulées ;
+   - migration dédiée + tests sur la garde (zone critique : une seule fuite
+     et c'est la conformité du client qui tombe) ;
+   - puis pages légales scaffoldées avec placeholders à remplir par Yacine
+     (dénomination, SIRET, adresse, hébergeur).
+2. **Appliquer V28 et V29 sur la base de dev réelle** (`pnpm migrate` avec
    `infra/docker-compose.yml`). Toujours pas fait : c'est le premier contact
    du runner à registre (2b7c8e8) avec une base ayant un historique. Le chemin
    baseline doit marquer V01→V27 puis n'exécuter que V28 et V29.
-2. **Chercher les autres divergences de la même famille que DISCOVERY**, c'est
-   la piste la plus rentable ouverte cette nuit. Le patron : une valeur que le
-   frontend envoie et que le backend n'accepte pas, jamais exercée par un
-   test. Commencer par les autres enums dupliqués entre `shared` et
-   `entities/enums.ts` (PipelineStatus, FollowUpType, DeliveryStatus, Tone,
-   WorkflowType) — le test de cohérence de cette nuit est directement
-   généralisable à chacun d'eux.
-3. **Vérifier si d'autres requêtes SQL brutes du produit n'ont jamais été
+3. **Tests HTTP de bout en bout** — désormais possibles : un vrai Postgres est
+   disponible dans le sandbox (voir « Bloqué sur »). Monter l'app Nest
+   complète avec supertest sur une base réelle et exercer inscription →
+   connexion → lead → audit → message, appels externes bouchonnés. C'est le
+   filet qui aurait attrapé DISCOVERY.
+4. **Tests sur `billing` et `auth`** (928 lignes cumulées, zéro test) — le
+   chemin de l'argent et la porte d'entrée, avant qu'un vrai paiement passe.
+5. **Vérifier si d'autres requêtes SQL brutes du produit n'ont jamais été
    exécutées** (reporté du 16/09, toujours valable et peu coûteux maintenant).
    Commencer par les `.query(` bruts hors du reaper.
-4. Piste UI restante, moins urgente : la page Découverte ne montre rien de ce
+6. Refactorer le prompt Claude en bloc `system` stable pour rendre le cache de
+   prompt possible, puis mesurer le coût réel sur une dizaine d'audits.
+7. Faire construire le frontend par le CI (le typecheck est vert aujourd'hui —
+   c'est le moment de verrouiller, avant qu'il ne redérive).
+8. Piste UI restante, moins urgente : la page Découverte ne montre rien de ce
    que le lead devient ensuite. Maintenant que l'ajout fonctionne, ce chemin
    va enfin être emprunté — il mérite un regard.
-5. `next build` complet à valider sur une vraie machine/CI avec accès internet
+9. `next build` complet à valider sur une vraie machine/CI avec accès internet
    (Google Fonts). Le typecheck est vert, il ne devrait rester que les polices.
-6. Mémo sans urgence : `apps/backend/.eslintrc.js` s'appuie sur des paquets
-   ESLint hoistés déclarés uniquement en devDependencies du frontend —
-   couplage implicite à expliciter si ça devient gênant.
+10. Mémo sans urgence : `apps/backend/.eslintrc.js` s'appuie sur des paquets
+    ESLint hoistés déclarés uniquement en devDependencies du frontend —
+    couplage implicite à expliciter si ça devient gênant.
+
+## Ce qui attend Yacine (hors du périmètre des sessions autonomes)
+
+Rien de ceci ne bloque le développement, mais tout bloque la mise en vente :
+`SENDGRID_FROM_EMAIL` + authentification du domaine (SPF/DKIM),
+`GOOGLE_PLACES_API_KEY`, `PAGESPEED_API_KEY`, Stripe en mode live, les
+informations légales de la société — et surtout **lancer le produit une fois
+de bout en bout avec de vraies clés**.
