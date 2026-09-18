@@ -1,0 +1,30 @@
+-- Ajout de la valeur 'DISCOVERY' à l'enum lead_source (V03).
+--
+-- ⚑ Correctif d'un bug BLOQUANT : les trois points d'ajout de la page
+-- Découverte (`apps/frontend/app/(dashboard)/discover/page.tsx` — recherche,
+-- scan, Google Places) postent depuis toujours `source: 'DISCOVERY'` vers
+-- POST /leads. Or `CreateLeadDto.source` porte `@IsEnum(LeadSourceEntity)` et
+-- le ValidationPipe global tourne en `whitelist + forbidNonWhitelisted` :
+-- chacun de ces appels était rejeté en 400 AVANT même d'atteindre le service.
+-- Autrement dit, **aucun lead n'a jamais pu être ajouté depuis la page
+-- Découverte** — la première brique du workflow cœur, par le chemin qui est
+-- précisément censé faire gagner du temps à l'utilisateur. Rien ne le
+-- signalait : le front affichait simplement le toast d'erreur générique.
+--
+-- Deux corrections étaient possibles :
+--   (a) faire envoyer MANUAL par le front ;
+--   (b) faire exister DISCOVERY pour de bon.
+-- (a) est plus court mais détruit définitivement l'information : un prospect
+-- trouvé par l'outil n'est pas une saisie manuelle, et une fois la ligne
+-- écrite en MANUAL, plus rien ne permet de distinguer les deux — ni pour le
+-- filtrage, ni pour mesurer ce que la Découverte rapporte réellement. On
+-- garde donc la sémantique que le produit utilisait déjà de fait.
+--
+-- ADD VALUE est idempotent via IF NOT EXISTS (PG 12+) et ne réécrit pas la
+-- table (contrairement à la recréation de type de V28) : aucun verrou long.
+-- ⚠️ `ALTER TYPE ... ADD VALUE` ne peut pas être suivi, DANS LA MÊME
+-- TRANSACTION, d'une utilisation de la valeur ajoutée. Ce fichier n'en fait
+-- aucune, et le runner n'enveloppe pas les fichiers dans une transaction
+-- (voir infra/scripts/migrate.sh) — mais ne rien ajouter ici qui lise ou
+-- écrive 'DISCOVERY'.
+ALTER TYPE lead_source ADD VALUE IF NOT EXISTS 'DISCOVERY';

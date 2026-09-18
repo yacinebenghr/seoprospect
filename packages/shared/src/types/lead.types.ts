@@ -3,6 +3,8 @@ export enum LeadSource {
   CSV_IMPORT = 'CSV_IMPORT',
   EXTENSION = 'EXTENSION',
   API = 'API',
+  /** Prospect ajouté depuis la page Découverte (recherche, scan, Places) — voir V29. */
+  DISCOVERY = 'DISCOVERY',
 }
 
 export enum PipelineStatus {
