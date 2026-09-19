@@ -21,6 +21,7 @@ import { MessageTemplate } from './database/entities/message-template.entity';
 import { LeadActivityLog } from './database/entities/lead-activity-log.entity';
 import { LeadTag } from './database/entities/lead-tag.entity';
 import { StripeEventRecord } from './database/entities/stripe-event.entity';
+import { OutreachRecipient } from './database/entities/outreach-recipient.entity';
 
 import { AuthModule } from './modules/auth/auth.module';
 import { LeadsModule } from './modules/leads/leads.module';
@@ -33,6 +34,7 @@ import { WorkflowsModule } from './modules/workflows/workflows.module';
 import { AnalyticsModule } from './modules/analytics/analytics.module';
 import { AdminModule } from './modules/admin/admin.module';
 import { BillingModule } from './modules/billing/billing.module';
+import { UnsubscribeModule } from './modules/unsubscribe/unsubscribe.module';
 
 @Module({
   imports: [
@@ -64,6 +66,7 @@ import { BillingModule } from './modules/billing/billing.module';
           LeadActivityLog,
           LeadTag,
           StripeEventRecord,
+          OutreachRecipient,
         ],
         synchronize: false,
         autoLoadEntities: true,
@@ -89,6 +92,7 @@ import { BillingModule } from './modules/billing/billing.module';
     AnalyticsModule,
     AdminModule,
     BillingModule,
+    UnsubscribeModule,
   ],
   providers: [
     {

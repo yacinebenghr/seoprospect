@@ -22,8 +22,9 @@ import { OrphanReaperService } from './orphan-reaper.service';
     TypeOrmModule.forFeature([WorkflowQueue, Audit, Message, Lead, OutreachEmail, FollowUp, User]),
     PipelineModule,
     LeadsModule,
-    // Pour EmailQuotaReservationService, réutilisé par DirectProcessorService
-    // .processFollowUp — voir email-quota-reservation.service.ts.
+    // Pour EmailQuotaReservationService et ProspectMailerService, réutilisés
+    // par DirectProcessorService.processFollowUp — voir
+    // email-quota-reservation.service.ts et prospect-mailer.service.ts.
     OutreachModule,
   ],
   controllers: [CallbackController],
