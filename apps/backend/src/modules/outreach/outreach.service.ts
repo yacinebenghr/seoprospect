@@ -4,10 +4,8 @@ import {
   Logger,
   NotFoundException,
 } from '@nestjs/common';
-import * as nodemailer from 'nodemailer';
 import { InjectRepository } from '@nestjs/typeorm';
 import { IsNull, Not, Repository } from 'typeorm';
-import { ConfigService } from '@nestjs/config';
 import { OutreachEmail } from '@/database/entities/outreach-email.entity';
 import { FollowUp } from '@/database/entities/follow-up.entity';
 import { Lead } from '@/database/entities/lead.entity';
@@ -22,10 +20,14 @@ import {
   TriggeredByEntity,
 } from '@/database/entities/enums';
 import { LeadsRepository } from '@/modules/leads/leads.repository';
-import { AppConfig } from '@/config/configuration';
 import { PipelineService } from '@/modules/pipeline/pipeline.service';
 import { checkEmailDeliverability } from '@/common/utils/email-deliverability.util';
 import { EmailQuotaReservationService } from '@/modules/outreach/email-quota-reservation.service';
+import {
+  ProspectMailerService,
+  RecipientUnsubscribedError,
+  SendGridError,
+} from '@/modules/outreach/prospect-mailer.service';
 
 @Injectable()
 export class OutreachService {
@@ -38,9 +40,9 @@ export class OutreachService {
     @InjectRepository(Message) private readonly messageRepo: Repository<Message>,
     @InjectRepository(User) private readonly userRepo: Repository<User>,
     private readonly leadsRepo: LeadsRepository,
-    private readonly config: ConfigService<AppConfig>,
     private readonly pipelineService: PipelineService,
     private readonly quotaReservation: EmailQuotaReservationService,
+    private readonly prospectMailer: ProspectMailerService,
   ) {}
 
   async sendEmail(userId: string, leadId: string, messageId: string): Promise<OutreachEmail> {
@@ -133,107 +135,35 @@ export class OutreachService {
       );
     });
 
-    // Determine the send strategy: custom SMTP > SendGrid > simulated
-    const hasCustomSmtp = !!(user?.smtpHost && user?.smtpUser && user?.smtpPass);
-    const sg = this.config.get('sendgrid', { infer: true });
-    const hasSendGrid = !!(sg?.apiKey && sg.fromEmail);
-
     let providerMessageId: string | undefined;
     let provider: string;
 
-    // Le bloc d'envoi lui-même est entouré d'un try/catch dont le seul rôle
-    // est de faire transiter la réservation créée ci-dessus (delivery_status
-    // = PENDING) vers FAILED avant de laisser remonter l'erreur d'origine
-    // (déjà un BadRequestException bien formé dans chaque branche ci-dessous,
-    // inchangé pour l'utilisateur) — sans ça, la ligne PENDING resterait
-    // orpheline jusqu'à sa péremption de 2 minutes (cf. migration V27),
-    // bloquant silencieusement le bouton "Envoyer" de la page Messages
-    // (qui traite toute ligne type IS NULL non-FAILED comme "déjà envoyé").
+    // L'envoi lui-même (garde de désinscription, pied de page, en-têtes
+    // List-Unsubscribe, puis dispatch SMTP perso > SendGrid > simulation) est
+    // délégué à ProspectMailerService — point de passage unique partagé avec
+    // les relances automatiques (DirectProcessorService.processFollowUp).
+    // Avant, ce bloc était une copie quasi identique de celui du worker : deux
+    // dispatches indépendants qu'aucune règle transverse ne pouvait couvrir.
+    //
+    // Le try/catch a un double rôle : faire transiter la réservation créée
+    // ci-dessus (delivery_status = PENDING) vers FAILED avant de laisser
+    // remonter l'erreur — sans ça, la ligne PENDING resterait orpheline
+    // jusqu'à sa péremption de 2 minutes (cf. migration V27), bloquant
+    // silencieusement le bouton "Envoyer" de la page Messages (qui traite
+    // toute ligne type IS NULL non-FAILED comme "déjà envoyé") — et traduire
+    // les erreurs du mailer en messages utilisateur.
     try {
-      if (hasCustomSmtp) {
-        // ── Custom SMTP (Starter+ feature) ────────────────────────────────
-        this.logger.log(`Sending via custom SMTP (${user!.smtpHost}) for user ${userId}`);
-        const transport = nodemailer.createTransport({
-          host: user!.smtpHost!,
-          port: user!.smtpPort ?? 587,
-          secure: (user!.smtpPort ?? 587) === 465,
-          auth: {
-            user: user!.smtpUser!,
-            pass: user!.smtpPass!,
-          },
-          connectionTimeout: 20_000,
-          greetingTimeout: 15_000,
-          socketTimeout: 30_000,
-        });
-
-        const fromAddress = user!.smtpFrom ?? user!.smtpUser!;
-
-        try {
-          const info = await transport.sendMail({
-            from: fromAddress,
-            to: lead.contactEmail,
-            subject: message.subject,
-            text: message.firstMessage,
-          });
-          providerMessageId = info.messageId;
-          this.logger.log(`Email sent via custom SMTP to ${lead.contactEmail} — messageId: ${info.messageId}`);
-        } catch (err: unknown) {
-          const msg = err instanceof Error ? err.message : String(err);
-          this.logger.error(`Custom SMTP send failed: ${msg}`);
-          throw new BadRequestException(
-            `L'envoi via votre SMTP a échoué : ${msg}. Vérifiez votre configuration SMTP dans les Paramètres.`,
-          );
-        } finally {
-          transport.close();
-        }
-        provider = 'smtp';
-      } else if (hasSendGrid) {
-        // ── SendGrid ──────────────────────────────────────────────────────
-        const payload = {
-          personalizations: [{ to: [{ email: lead.contactEmail }] }],
-          from: { email: sg!.fromEmail },
-          subject: message.subject,
-          content: [{ type: 'text/plain', value: message.firstMessage }],
-        };
-
-        const controller = new AbortController();
-        const timeout = setTimeout(() => controller.abort(), 30_000);
-        let response: Response;
-        try {
-          response = await fetch('https://api.sendgrid.com/v3/mail/send', {
-            method: 'POST',
-            headers: {
-              Authorization: `Bearer ${sg!.apiKey}`,
-              'Content-Type': 'application/json',
-            },
-            body: JSON.stringify(payload),
-            signal: controller.signal,
-          });
-        } finally {
-          clearTimeout(timeout);
-        }
-
-        if (!response.ok) {
-          const body = await response.text().catch(() => '');
-          this.logger.error(`SendGrid error ${response.status}: ${body}`);
-          throw new BadRequestException(`Erreur SendGrid (${response.status}) : ${body || 'envoi échoué'}`);
-        }
-
-        providerMessageId = response.headers.get('x-message-id') ?? undefined;
-        this.logger.log(`Email sent via SendGrid to ${lead.contactEmail}`);
-        provider = 'sendgrid';
-      } else {
-        // ── Dev simulation ──────────────────────────────────────────────────
-        this.logger.warn('⚠️  No email provider configured — simulating email send (DEV mode)');
-        this.logger.log(
-          `📧 [SIMULATED] To: ${lead.contactEmail} | Subject: ${message.subject} | Lead: ${lead.companyName}`,
-        );
-        providerMessageId = `sim-${Date.now()}`;
-        provider = 'simulated';
-      }
+      const sent = await this.prospectMailer.send({
+        user,
+        to: lead.contactEmail,
+        subject: message.subject!,
+        body: message.firstMessage!,
+      });
+      providerMessageId = sent.providerMessageId;
+      provider = sent.provider;
     } catch (err) {
       await this.quotaReservation.markFailed(outreachEmail);
-      throw err;
+      throw this.toUserFacingSendError(err);
     }
 
     // L'envoi a réussi : on FAIT ÉVOLUER la ligne réservée (PENDING → SENT)
@@ -264,6 +194,30 @@ export class OutreachService {
       where: { leadId },
       order: { createdAt: 'DESC' },
     });
+  }
+
+  /**
+   * Traduit les erreurs de ProspectMailerService en messages destinés à
+   * l'utilisateur. Le mailer est partagé avec le worker de relances, qui n'a
+   * pas d'interlocuteur humain : c'est donc ici, et pas dans le mailer, que
+   * les erreurs prennent leur forme « écran ».
+   */
+  private toUserFacingSendError(err: unknown): unknown {
+    if (err instanceof RecipientUnsubscribedError) {
+      return new BadRequestException(err.message);
+    }
+    if (err instanceof SendGridError) {
+      return new BadRequestException(err.message);
+    }
+    // Échec du transport SMTP personnalisé : l'utilisateur peut agir dessus,
+    // on le renvoie vers ses Paramètres plutôt que de laisser fuir une erreur
+    // technique nue (ancien comportement de la branche SMTP supprimée).
+    if (err instanceof Error && !(err instanceof BadRequestException)) {
+      return new BadRequestException(
+        `L'envoi de l'email a échoué : ${err.message}. Si vous utilisez votre propre SMTP, vérifiez sa configuration dans les Paramètres.`,
+      );
+    }
+    return err;
   }
 
   /**

@@ -2,7 +2,6 @@ import { Injectable, Logger } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { ConfigService } from '@nestjs/config';
-import * as nodemailer from 'nodemailer';
 import { Audit } from '@/database/entities/audit.entity';
 import { Message } from '@/database/entities/message.entity';
 import { Lead } from '@/database/entities/lead.entity';
@@ -11,7 +10,6 @@ import { OutreachEmail } from '@/database/entities/outreach-email.entity';
 import { User } from '@/database/entities/user.entity';
 import {
   AuditStatusEntity,
-  DeliveryStatus,
   FollowUpStatus,
   FollowUpType,
   MessageStatusEntity,
@@ -25,6 +23,10 @@ import { AppConfig } from '@/config/configuration';
 import { WorkflowQueue } from '@/database/entities/workflow-queue.entity';
 import { checkEmailDeliverability } from '@/common/utils/email-deliverability.util';
 import { EmailQuotaReservationService } from '@/modules/outreach/email-quota-reservation.service';
+import {
+  ProspectMailerService,
+  RecipientUnsubscribedError,
+} from '@/modules/outreach/prospect-mailer.service';
 import {
   FOLLOW_UP_PIPELINE_NOTE,
   FOLLOW_UP_PIPELINE_STATUS,
@@ -67,6 +69,7 @@ export class DirectProcessorService {
     private readonly realtime: RealtimeBroadcastService,
     private readonly config: ConfigService<AppConfig>,
     private readonly quotaReservation: EmailQuotaReservationService,
+    private readonly prospectMailer: ProspectMailerService,
   ) {}
 
   private async callClaude(prompt: string, maxTokens: number): Promise<string> {
@@ -387,15 +390,33 @@ Return ONLY a JSON object (no markdown, no code fences):
       return;
     }
 
-    // Même stratégie d'envoi que l'email initial (outreach.service) :
-    // SMTP personnalisé de l'utilisateur > SendGrid global > simulation dev.
-    // Avant ce correctif, les relances ignoraient le SMTP perso : un utilisateur
-    // Starter+ sans SendGrid global voyait ses relances "envoyées" (SENT en base)
-    // alors qu'elles étaient simulées — jamais délivrées au prospect.
+    // Même stratégie d'envoi que l'email initial (outreach.service) : SMTP
+    // personnalisé de l'utilisateur > SendGrid global > simulation dev. Elle
+    // n'est plus recopiée ici — ProspectMailerService l'applique pour les deux
+    // chemins. Avant qu'elle ne soit partagée, les relances ignoraient le SMTP
+    // perso : un utilisateur Starter+ sans SendGrid global voyait ses relances
+    // "envoyées" (SENT en base) alors qu'elles étaient simulées — jamais
+    // délivrées au prospect. Un bug que la duplication rendait possible.
     const user = await this.userRepo.findOne({ where: { id: lead.userId } });
-    const hasCustomSmtp = !!(user?.smtpHost && user?.smtpUser && user?.smtpPass);
-    const sg = this.config.get('sendgrid', { infer: true });
-    const hasSendGrid = !!(sg?.apiKey && sg.fromEmail);
+
+    // Lead orphelin (son propriétaire n'existe plus) : l'ancien comportement
+    // envoyait quand même la relance, puis créait une ligne SENT directe faute
+    // de quota à vérifier. Ce n'est plus tenable depuis la désinscription : le
+    // périmètre d'une désinscription est le couple (expéditeur, destinataire)
+    // — sans expéditeur, impossible de savoir si ce prospect s'est désinscrit,
+    // ni de lui offrir un lien pour le faire. On enverrait donc un email de
+    // prospection au nom d'un compte disparu, sans échappatoire pour celui qui
+    // le reçoit. La relance est close (SKIPPED, terminal) plutôt que réessayée
+    // en boucle par la file : le propriétaire ne réapparaîtra pas.
+    if (!user) {
+      followUp.status = FollowUpStatus.SKIPPED;
+      followUp.skipReason = 'Le compte à l’origine de cette relance n’existe plus';
+      await this.followUpRepo.save(followUp);
+      this.logger.error(
+        `Follow-up ${followUpId} skipped for lead ${leadId} — owner ${lead.userId} not found (orphaned lead)`,
+      );
+      return;
+    }
 
     // Quota journalier d'emails : l'envoi initial (outreach.service.ts) et
     // l'envoi manuel de relance (followups.service.ts::sendNow) vérifient déjà
@@ -418,120 +439,76 @@ Return ONLY a JSON object (no markdown, no code fences):
     // ré-enqueuera automatiquement — elle partira dès que le quota du jour le
     // permet, sans intervention. Le badge "en retard" du Centre de relances
     // (déjà basé sur `scheduledAt`) rend ce délai visible entre-temps.
-    let outreachEmail: OutreachEmail | null = null;
-    if (user) {
-      outreachEmail = await this.outreachEmailRepo.manager.transaction(async (manager) => {
-        await this.quotaReservation.acquireLock(manager, user.id);
-        const emailsToday = await this.quotaReservation.countTodayEmails(manager, user.id);
-        if (emailsToday >= user.emailQuotaDaily) {
-          return null;
-        }
-        return this.quotaReservation.insertReservation(
-          manager,
-          { leadId, messageId, subject, body, type },
-          "Une relance vient déjà d'être réservée pour ce lead par une autre requête concurrente — vérifiez l'historique d'envoi.",
-        );
-      });
-
-      if (!outreachEmail) {
-        this.logger.warn(
-          `Follow-up ${followUpId} deferred (not sent, stays SCHEDULED) for lead ${leadId} — daily email quota reached for user ${user.id}, will retry on next scheduler tick`,
-        );
-        return;
+    const outreachEmail = await this.outreachEmailRepo.manager.transaction(async (manager) => {
+      await this.quotaReservation.acquireLock(manager, user.id);
+      const emailsToday = await this.quotaReservation.countTodayEmails(manager, user.id);
+      if (emailsToday >= user.emailQuotaDaily) {
+        return null;
       }
+      return this.quotaReservation.insertReservation(
+        manager,
+        { leadId, messageId, subject, body, type },
+        "Une relance vient déjà d'être réservée pour ce lead par une autre requête concurrente — vérifiez l'historique d'envoi.",
+      );
+    });
+
+    if (!outreachEmail) {
+      this.logger.warn(
+        `Follow-up ${followUpId} deferred (not sent, stays SCHEDULED) for lead ${leadId} — daily email quota reached for user ${user.id}, will retry on next scheduler tick`,
+      );
+      return;
     }
 
     let providerMessageId: string | undefined;
     let provider: string;
 
-    // Comme pour l'email initial (outreach.service.ts), tout échec d'envoi
-    // fait transiter la réservation PENDING vers FAILED avant de laisser
-    // remonter l'erreur — sinon la ligne resterait orpheline jusqu'à sa
-    // péremption de 2 minutes, gelant inutilement un slot de quota.
+    // Envoi délégué à ProspectMailerService — le même point de passage que
+    // l'email initial (outreach.service.ts). C'est lui qui porte la garde de
+    // désinscription, le pied de page et les en-têtes List-Unsubscribe : les
+    // relances sont précisément les envois qu'un prospect cherche à faire
+    // cesser, elles ne peuvent pas emprunter un chemin d'envoi parallèle.
+    //
+    // Comme pour l'email initial, tout échec d'envoi fait transiter la
+    // réservation PENDING vers FAILED avant de laisser remonter l'erreur —
+    // sinon la ligne resterait orpheline jusqu'à sa péremption de 2 minutes,
+    // gelant inutilement un slot de quota.
     try {
-      if (hasCustomSmtp) {
-        const transport = nodemailer.createTransport({
-          host: user!.smtpHost!,
-          port: user!.smtpPort ?? 587,
-          secure: (user!.smtpPort ?? 587) === 465,
-          auth: { user: user!.smtpUser!, pass: user!.smtpPass! },
-          connectionTimeout: 20_000,
-          greetingTimeout: 15_000,
-          socketTimeout: 30_000,
-        });
-        try {
-          const info = await transport.sendMail({
-            from: user!.smtpFrom ?? user!.smtpUser!,
-            to: lead.contactEmail,
-            subject,
-            text: body,
-          });
-          providerMessageId = info.messageId;
-        } finally {
-          transport.close();
-        }
-        provider = 'smtp';
-        this.logger.log(`Follow-up sent via custom SMTP to ${lead.contactEmail}`);
-      } else if (hasSendGrid) {
-        const controller = new AbortController();
-        const timeout = setTimeout(() => controller.abort(), 30_000);
-        try {
-          const response = await fetch('https://api.sendgrid.com/v3/mail/send', {
-            method: 'POST',
-            headers: {
-              Authorization: `Bearer ${sg!.apiKey}`,
-              'Content-Type': 'application/json',
-            },
-            body: JSON.stringify({
-              personalizations: [{ to: [{ email: lead.contactEmail }] }],
-              from: { email: sg!.fromEmail },
-              subject,
-              content: [{ type: 'text/plain', value: body }],
-            }),
-            signal: controller.signal,
-          });
-          if (!response.ok) {
-            const errText = await response.text().catch(() => '');
-            throw new Error(`SendGrid error ${response.status}: ${errText}`);
-          }
-          providerMessageId = response.headers.get('x-message-id') ?? undefined;
-        } finally {
-          clearTimeout(timeout);
-        }
-        provider = 'sendgrid';
-      } else {
-        this.logger.warn(`No email provider configured — simulating follow-up send to ${lead.contactEmail}`);
-        providerMessageId = `sim-${Date.now()}`;
-        provider = 'simulated';
-      }
+      const sent = await this.prospectMailer.send({
+        user,
+        to: lead.contactEmail,
+        subject,
+        body,
+      });
+      providerMessageId = sent.providerMessageId;
+      provider = sent.provider;
     } catch (err) {
-      if (outreachEmail) {
-        await this.quotaReservation.markFailed(outreachEmail);
+      await this.quotaReservation.markFailed(outreachEmail);
+
+      // Une désinscription n'est pas un échec technique : il n'y a rien à
+      // réessayer, et laisser l'erreur remonter ferait retenter le job par la
+      // file à chaque tick. La relance est close (SKIPPED, état terminal) avec
+      // un motif lisible dans le Centre de relances. En pratique ce chemin est
+      // rare — la désinscription annule déjà les relances SCHEDULED — mais il
+      // couvre la course : le prospect se désinscrit après que le job a été
+      // mis en file. C'est justement là que la garde doit tenir.
+      if (err instanceof RecipientUnsubscribedError) {
+        followUp.status = FollowUpStatus.SKIPPED;
+        followUp.skipReason = 'Le destinataire s’est désinscrit';
+        await this.followUpRepo.save(followUp);
+        this.logger.warn(
+          `Follow-up ${followUpId} skipped for lead ${leadId} — recipient unsubscribed`,
+        );
+        return;
       }
+
       throw err;
     }
 
-    if (outreachEmail) {
-      // Fait évoluer la réservation PENDING vers SENT (cas normal).
-      await this.quotaReservation.markSent(outreachEmail, providerMessageId, provider);
-    } else {
-      // Cas résiduel : lead.userId ne pointe vers aucun utilisateur existant
-      // (incohérence de données) — aucune réservation n'a pu être créée plus
-      // haut faute de quota à vérifier. On garde l'ancien comportement
-      // (création directe de la ligne SENT) plutôt que de bloquer l'envoi.
-      const created = this.outreachEmailRepo.create({
-        leadId,
-        messageId,
-        type,
-        subject,
-        body,
-        sentAt: new Date(),
-        deliveryStatus: DeliveryStatus.SENT,
-        providerMessageId,
-        provider,
-      });
-      await this.outreachEmailRepo.save(created);
-    }
+    // Fait évoluer la réservation PENDING vers SENT. La branche « pas de
+    // réservation » qui existait ici (création directe d'une ligne SENT pour
+    // un lead orphelin) a disparu avec la sortie SKIPPED ajoutée plus haut :
+    // il n'existe plus de chemin d'envoi sans utilisateur.
+    await this.quotaReservation.markSent(outreachEmail, providerMessageId, provider);
 
     followUp.status = FollowUpStatus.SENT;
     followUp.executedAt = new Date();

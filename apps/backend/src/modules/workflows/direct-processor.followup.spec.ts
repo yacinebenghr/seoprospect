@@ -1,6 +1,5 @@
 import { ObjectLiteral, Repository } from 'typeorm';
 import { ConfigService } from '@nestjs/config';
-import * as nodemailer from 'nodemailer';
 import { DirectProcessorService } from './direct-processor.service';
 import { Audit } from '@/database/entities/audit.entity';
 import { Message } from '@/database/entities/message.entity';
@@ -19,18 +18,20 @@ import {
 import { PipelineService } from '@/modules/pipeline/pipeline.service';
 import { RealtimeBroadcastService } from '@/modules/pipeline/realtime-broadcast.service';
 import { EmailQuotaReservationService } from '@/modules/outreach/email-quota-reservation.service';
+import {
+  ProspectMailerService,
+  RecipientUnsubscribedError,
+} from '@/modules/outreach/prospect-mailer.service';
 import { checkEmailDeliverability } from '@/common/utils/email-deliverability.util';
 import { AppConfig } from '@/config/configuration';
 
 jest.mock('@/common/utils/email-deliverability.util', () => ({
   checkEmailDeliverability: jest.fn(),
 }));
-jest.mock('nodemailer', () => ({ createTransport: jest.fn() }));
 
 const mockedDeliverability = checkEmailDeliverability as jest.MockedFunction<
   typeof checkEmailDeliverability
 >;
-const mockedNodemailer = nodemailer as jest.Mocked<typeof nodemailer>;
 
 /**
  * `processFollowUp` est le seul chemin du produit qui envoie un email au
@@ -63,6 +64,11 @@ describe('DirectProcessorService.processFollowUp', () => {
   >;
   let config: { get: jest.Mock };
   let pipelineService: { updateStatus: jest.Mock };
+  // Le dispatch lui-même (SMTP perso / SendGrid / simulation, garde de
+  // désinscription, pied de page, en-têtes List-Unsubscribe) appartient à
+  // ProspectMailerService et a sa propre spec : ce qui se vérifie ICI, c'est ce
+  // que le worker lui demande d'envoyer et ce qu'il fait de ses erreurs.
+  let prospectMailer: { send: jest.Mock };
   let service: DirectProcessorService;
 
   const LEAD_ID = 'lead-1';
@@ -162,6 +168,9 @@ describe('DirectProcessorService.processFollowUp', () => {
     // Aucun provider configuré par défaut → mode simulation (aucun appel réseau).
     config = { get: jest.fn(() => undefined) };
     pipelineService = { updateStatus: jest.fn() };
+    prospectMailer = {
+      send: jest.fn(async () => ({ providerMessageId: 'sim-1', provider: 'simulated' as const })),
+    };
 
     mockedDeliverability.mockResolvedValue({ valid: true });
 
@@ -181,6 +190,7 @@ describe('DirectProcessorService.processFollowUp', () => {
       {} as RealtimeBroadcastService,
       config as unknown as ConfigService<AppConfig>,
       quotaReservation as unknown as EmailQuotaReservationService,
+      prospectMailer as unknown as ProspectMailerService,
     );
   });
 
@@ -356,31 +366,28 @@ describe('DirectProcessorService.processFollowUp', () => {
       expect(savedFollowUp()?.executedAt).toBeInstanceOf(Date);
     });
 
-    it('utilise le SMTP personnalisé de l’utilisateur quand il est configuré', async () => {
-      userRepo.findOne.mockResolvedValue(
-        aUser({
-          smtpHost: 'smtp.exemple.fr',
-          smtpPort: 587,
-          smtpUser: 'moi@exemple.fr',
-          smtpPass: 'secret',
-          smtpFrom: 'contact@exemple.fr',
-        }),
-      );
-      const sendMail = jest.fn(async () => ({ messageId: '<abc@exemple.fr>' }));
-      const close = jest.fn();
-      mockedNodemailer.createTransport.mockReturnValue({ sendMail, close } as never);
+    it('délègue au point de passage unique, avec le destinataire et le contenu attendus', async () => {
+      const user = aUser({
+        smtpHost: 'smtp.exemple.fr',
+        smtpUser: 'moi@exemple.fr',
+        smtpPass: 'secret',
+      });
+      userRepo.findOne.mockResolvedValue(user);
+      prospectMailer.send.mockResolvedValue({
+        providerMessageId: '<abc@exemple.fr>',
+        provider: 'smtp',
+      });
 
       await service.processFollowUp(anItem());
 
-      expect(sendMail).toHaveBeenCalledWith(
-        expect.objectContaining({
-          from: 'contact@exemple.fr',
-          to: 'contact@boulangerie-martin.fr',
-          subject: 'Re: Votre visibilité Google',
-          text: 'Relance J+3',
-        }),
-      );
-      expect(close).toHaveBeenCalled();
+      // `user` est transmis tel quel : c'est lui qui porte à la fois le SMTP
+      // personnalisé et le périmètre de désinscription côté mailer.
+      expect(prospectMailer.send).toHaveBeenCalledWith({
+        user,
+        to: 'contact@boulangerie-martin.fr',
+        subject: 'Re: Votre visibilité Google',
+        body: 'Relance J+3',
+      });
       expect(quotaReservation.markSent).toHaveBeenCalledWith(
         expect.anything(),
         '<abc@exemple.fr>',
@@ -388,32 +395,8 @@ describe('DirectProcessorService.processFollowUp', () => {
       );
     });
 
-    it('ferme le transport SMTP même quand l’envoi échoue (pas de socket fuitée)', async () => {
-      userRepo.findOne.mockResolvedValue(
-        aUser({ smtpHost: 'smtp.exemple.fr', smtpUser: 'moi@exemple.fr', smtpPass: 'secret' }),
-      );
-      const close = jest.fn();
-      mockedNodemailer.createTransport.mockReturnValue({
-        sendMail: jest.fn(async () => {
-          throw new Error('SMTP 535 auth failed');
-        }),
-        close,
-      } as never);
-
-      await expect(service.processFollowUp(anItem())).rejects.toThrow('SMTP 535');
-      expect(close).toHaveBeenCalled();
-    });
-
     it('un échec d’envoi libère la réservation (FAILED) et laisse la relance SCHEDULED', async () => {
-      userRepo.findOne.mockResolvedValue(
-        aUser({ smtpHost: 'smtp.exemple.fr', smtpUser: 'moi@exemple.fr', smtpPass: 'secret' }),
-      );
-      mockedNodemailer.createTransport.mockReturnValue({
-        sendMail: jest.fn(async () => {
-          throw new Error('SMTP 535 auth failed');
-        }),
-        close: jest.fn(),
-      } as never);
+      prospectMailer.send.mockRejectedValue(new Error('SMTP 535 auth failed'));
 
       await expect(service.processFollowUp(anItem())).rejects.toThrow('SMTP 535');
 
@@ -424,21 +407,65 @@ describe('DirectProcessorService.processFollowUp', () => {
       expect(followUpRepo.save).not.toHaveBeenCalled();
     });
 
-    it('utilisateur introuvable (donnée incohérente) → envoi simulé + ligne SENT directe', async () => {
+    /**
+     * Lead orphelin : son propriétaire n'existe plus. L'ancien comportement
+     * envoyait quand même la relance et créait une ligne SENT directe. Ce
+     * chemin a été fermé avec la désinscription — sans expéditeur, on ne peut
+     * ni vérifier une désinscription ni offrir un lien pour s'en créer une, et
+     * l'email partirait au nom d'un compte disparu.
+     */
+    it('propriétaire du lead introuvable → SKIPPED, aucun envoi', async () => {
       userRepo.findOne.mockResolvedValue(null);
 
       await service.processFollowUp(anItem());
 
+      expect(prospectMailer.send).not.toHaveBeenCalled();
       expect(quotaReservation.insertReservation).not.toHaveBeenCalled();
-      expect(outreachEmailRepo.create).toHaveBeenCalledWith(
-        expect.objectContaining({
-          leadId: LEAD_ID,
-          messageId: MESSAGE_ID,
-          type: FollowUpType.FOLLOWUP_1,
-          deliveryStatus: DeliveryStatus.SENT,
-        }),
+      expect(outreachEmailRepo.create).not.toHaveBeenCalled();
+      expect(savedFollowUp()?.status).toBe(FollowUpStatus.SKIPPED);
+      expect(savedFollowUp()?.skipReason).toBe(
+        'Le compte à l’origine de cette relance n’existe plus',
       );
-      expect(savedFollowUp()?.status).toBe(FollowUpStatus.SENT);
+    });
+  });
+
+  /**
+   * ⚑ Zone critique conformité. La garde vit dans ProspectMailerService (sa
+   * propre spec la couvre) ; ce qui se vérifie ici, c'est que le worker en
+   * TIRE LES BONNES CONCLUSIONS. Une désinscription n'est pas un échec
+   * technique : la laisser remonter ferait retenter le job à chaque tick de la
+   * file, indéfiniment, contre un prospect qui a demandé qu'on le laisse
+   * tranquille.
+   *
+   * Ce chemin est une course rare — la désinscription annule déjà les relances
+   * SCHEDULED — mais c'est exactement le trou qu'il reste : le prospect se
+   * désinscrit APRÈS la mise en file du job.
+   */
+  describe('destinataire désinscrit', () => {
+    beforeEach(() => {
+      prospectMailer.send.mockRejectedValue(
+        new RecipientUnsubscribedError('contact@boulangerie-martin.fr'),
+      );
+    });
+
+    it('clôt la relance en SKIPPED avec un motif lisible, sans relever l’erreur', async () => {
+      await expect(service.processFollowUp(anItem())).resolves.toBeUndefined();
+
+      expect(savedFollowUp()?.status).toBe(FollowUpStatus.SKIPPED);
+      expect(savedFollowUp()?.skipReason).toBe('Le destinataire s’est désinscrit');
+    });
+
+    it('libère la réservation de quota (l’email n’est jamais parti)', async () => {
+      await service.processFollowUp(anItem());
+
+      expect(quotaReservation.markFailed).toHaveBeenCalledTimes(1);
+      expect(quotaReservation.markSent).not.toHaveBeenCalled();
+    });
+
+    it('ne fait pas avancer le pipeline commercial', async () => {
+      await service.processFollowUp(anItem());
+
+      expect(pipelineService.updateStatus).not.toHaveBeenCalled();
     });
   });
 
@@ -497,31 +524,18 @@ describe('DirectProcessorService.processFollowUp', () => {
     });
 
     it('échec d’envoi → le pipeline ne bouge pas', async () => {
-      userRepo.findOne.mockResolvedValue(
-        aUser({ smtpHost: 'smtp.exemple.fr', smtpUser: 'moi@exemple.fr', smtpPass: 'secret' }),
-      );
-      mockedNodemailer.createTransport.mockReturnValue({
-        sendMail: jest.fn(async () => {
-          throw new Error('SMTP 535 auth failed');
-        }),
-        close: jest.fn(),
-      } as never);
+      prospectMailer.send.mockRejectedValue(new Error('SMTP 535 auth failed'));
 
       await expect(service.processFollowUp(anItem())).rejects.toThrow('SMTP 535');
       expect(pipelineService.updateStatus).not.toHaveBeenCalled();
     });
 
-    it('utilisateur introuvable : l’email est quand même parti, donc le pipeline avance', async () => {
+    it('propriétaire du lead introuvable → le pipeline ne bouge pas (rien n’est parti)', async () => {
       userRepo.findOne.mockResolvedValue(null);
 
       await service.processFollowUp(anItem());
 
-      expect(pipelineService.updateStatus).toHaveBeenCalledWith(
-        LEAD_ID,
-        PipelineStatusEntity.FOLLOWUP_1,
-        TriggeredByEntity.WORKFLOW,
-        expect.any(String),
-      );
+      expect(pipelineService.updateStatus).not.toHaveBeenCalled();
     });
   });
 });
