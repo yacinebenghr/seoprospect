@@ -2,9 +2,11 @@
 
 import { useState } from 'react';
 import { useParams } from 'next/navigation';
+import Link from 'next/link';
 import { useMutation, useQuery } from '@tanstack/react-query';
 import axios from 'axios';
 import { Button } from '@/components/ui/button';
+import { LEGAL_ROUTES } from '@/lib/legal';
 import { AlertCircle, CheckCircle2, Loader2, MailX, RefreshCw, Zap } from 'lucide-react';
 
 const BACKEND_URL = process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:4000';
@@ -201,6 +203,16 @@ function Shell({ children }: { children: React.ReactNode }) {
         </div>
         <p className="text-xs text-muted-foreground">Envoyé avec SEOProspect</p>
       </div>
+
+      {/* Quelqu'un qui arrive ici veut souvent savoir, au-delà de l'arrêt des
+          envois, d'où venaient ses données. La réponse est dans la section 3
+          de la politique de confidentialité. */}
+      <Link
+        href={LEGAL_ROUTES.privacy}
+        className="text-xs text-muted-foreground hover:text-violet-700 underline underline-offset-2 mt-2"
+      >
+        Comment vos données sont traitées
+      </Link>
     </div>
   );
 }

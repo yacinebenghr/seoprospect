@@ -15,6 +15,7 @@ import { Label } from '@/components/ui/label';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { PasswordInput } from '@/components/shared/PasswordInput';
 import { useToast } from '@/components/ui/use-toast';
+import { LEGAL_ROUTES } from '@/lib/legal';
 import axios from 'axios';
 
 const signupSchema = z.object({
@@ -91,6 +92,22 @@ function SignupForm() {
             <Button type="submit" className="w-full" disabled={isSubmitting}>
               {isSubmitting ? 'Création du compte…' : 'Créer mon compte'}
             </Button>
+            {/* Acceptation « par action » plutôt qu'une case à cocher : le
+                bouton porte l'engagement, la mention est juste au-dessus et
+                les deux liens sont accessibles avant de cliquer. Une case
+                obligatoire ajouterait une friction supplémentaire sans rien
+                apporter de plus sur le plan probatoire pour un contrat B2B. */}
+            <p className="text-xs text-muted-foreground text-center leading-relaxed">
+              En créant un compte, vous acceptez les{' '}
+              <Link href={LEGAL_ROUTES.terms} className="text-primary hover:underline">
+                conditions générales
+              </Link>{' '}
+              et la{' '}
+              <Link href={LEGAL_ROUTES.privacy} className="text-primary hover:underline">
+                politique de confidentialité
+              </Link>
+              .
+            </p>
           </form>
           <p className="mt-4 text-center text-sm text-muted-foreground">
             Déjà un compte ?{' '}

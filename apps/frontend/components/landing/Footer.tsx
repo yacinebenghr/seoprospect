@@ -2,6 +2,7 @@
 
 import Link from 'next/link';
 import { Zap } from 'lucide-react';
+import { LEGAL_ROUTES } from '@/lib/legal';
 
 // Uniquement des liens qui mènent quelque part — les colonnes de liens morts
 // (« Changelog », « Careers », « API Reference »… tous vers #) et les icônes
@@ -22,6 +23,11 @@ const links = {
   Contact: [
     { label: 'Support', href: 'mailto:support@seoprospect.io' },
     { label: 'Facturation', href: 'mailto:billing@seoprospect.io' },
+  ],
+  Légal: [
+    { label: 'Mentions légales', href: LEGAL_ROUTES.legalNotice },
+    { label: 'CGV', href: LEGAL_ROUTES.terms },
+    { label: 'Confidentialité', href: LEGAL_ROUTES.privacy },
   ],
 };
 
@@ -47,7 +53,10 @@ export default function Footer() {
     <footer className="relative pt-16 pb-10 px-4 sm:px-6 lg:px-8 border-t border-white/8">
       <div className="max-w-7xl mx-auto">
         {/* Top: logo + columns */}
-        <div className="grid grid-cols-2 md:grid-cols-4 gap-10 mb-14">
+        {/* 5 colonnes (marque + 4 catégories) : une seule rangée à partir de
+            lg, deux rangées équilibrées sur tablette plutôt que cinq colonnes
+            écrasées. */}
+        <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-5 gap-10 mb-14">
           {/* Brand column */}
           <div className="col-span-2 md:col-span-1">
             <Link href="/" className="inline-flex items-center gap-2 mb-4">
