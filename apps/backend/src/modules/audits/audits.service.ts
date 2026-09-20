@@ -15,6 +15,7 @@ import { LeadsRepository } from '@/modules/leads/leads.repository';
 import { AppConfig } from '@/config/configuration';
 import { AuditIssue, QuickWin } from '@seoprospect/shared';
 import { getDayBoundaries } from '@/common/utils/timezone.util';
+import { buildPublicUrl } from '@/common/utils/public-url.util';
 
 /**
  * Forme exacte de la réponse du rapport public partagé (`GET /audits/public/:token`).
@@ -172,10 +173,9 @@ export class AuditsService {
 
     // Reuse existing token if already shared
     if (audit.shareToken) {
-      const frontendUrl = this.config.get('frontendUrl', { infer: true }) ?? 'http://localhost:3000';
       return {
         shareToken: audit.shareToken,
-        shareUrl: `${frontendUrl.replace(/\/$/, '')}/audit/${audit.shareToken}`,
+        shareUrl: buildPublicUrl(this.config, `/audit/${audit.shareToken}`),
       };
     }
 
@@ -183,10 +183,9 @@ export class AuditsService {
     audit.shareToken = token;
     await this.auditRepo.save(audit);
 
-    const frontendUrl = this.config.get('frontendUrl', { infer: true }) ?? 'http://localhost:3000';
     return {
       shareToken: token,
-      shareUrl: `${frontendUrl.replace(/\/$/, '')}/audit/${token}`,
+      shareUrl: buildPublicUrl(this.config, `/audit/${token}`),
     };
   }
 

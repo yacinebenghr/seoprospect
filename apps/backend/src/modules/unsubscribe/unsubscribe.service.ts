@@ -9,6 +9,7 @@ import { Lead } from '@/database/entities/lead.entity';
 import { User } from '@/database/entities/user.entity';
 import { FollowUpStatus } from '@/database/entities/enums';
 import { AppConfig } from '@/config/configuration';
+import { buildPublicUrl } from '@/common/utils/public-url.util';
 
 /** Ce que la page publique a le droit de savoir avant le clic. */
 export interface UnsubscribeTarget {
@@ -91,11 +92,7 @@ export class UnsubscribeService {
 
   /** Lien à placer en pied d'email et dans l'en-tête `List-Unsubscribe`. */
   buildUnsubscribeUrl(token: string): string {
-    const base = (this.config.get('frontendUrl', { infer: true }) ?? 'http://localhost:3000').replace(
-      /\/+$/,
-      '',
-    );
-    return `${base}/unsubscribe/${token}`;
+    return buildPublicUrl(this.config, `/unsubscribe/${token}`);
   }
 
   /**

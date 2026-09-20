@@ -15,6 +15,7 @@ import { randomBytes, createHash } from 'crypto';
 import { User } from '@/database/entities/user.entity';
 import { AppConfig } from '@/config/configuration';
 import { MailerService } from '@/modules/mailer/mailer.service';
+import { buildPublicUrl } from '@/common/utils/public-url.util';
 import {
   SignupDto,
   LoginDto,
@@ -137,8 +138,7 @@ export class AuthService {
     user.resetTokenExpiresAt = expiresAt;
     await this.userRepo.save(user);
 
-    const frontendUrl = this.config.get('frontendUrl', { infer: true }) ?? 'http://localhost:3000';
-    const resetUrl = `${frontendUrl.replace(/\/$/, '')}/reset-password?token=${rawToken}`;
+    const resetUrl = buildPublicUrl(this.config, `/reset-password?token=${rawToken}`);
 
     const result = await this.mailer.send({
       to: user.email,

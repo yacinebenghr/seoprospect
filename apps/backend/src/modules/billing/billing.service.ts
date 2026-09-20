@@ -15,6 +15,7 @@ import { StripeEventRecord } from '@/database/entities/stripe-event.entity';
 import { PlanType } from '@/database/entities/enums';
 import { AppConfig } from '@/config/configuration';
 import { PaidPlan } from './dto/billing.dto';
+import { frontendBaseUrl } from '@/common/utils/public-url.util';
 
 /**
  * GAP-06 — Intégration Stripe.
@@ -260,7 +261,7 @@ export class BillingService {
 
     const priceId = this.priceForPlan(plan);
     const customerId = await this.ensureCustomer(user);
-    const frontendUrl = this.config.get('frontendUrl', { infer: true }) ?? 'http://localhost:3000';
+    const frontendUrl = frontendBaseUrl(this.config);
 
     const session = await this.stripeRequest<StripeCheckoutSession>(
       '/checkout/sessions',
@@ -300,7 +301,7 @@ export class BillingService {
       );
     }
 
-    const frontendUrl = this.config.get('frontendUrl', { infer: true }) ?? 'http://localhost:3000';
+    const frontendUrl = frontendBaseUrl(this.config);
     const session = await this.stripeRequest<{ url: string }>(
       '/billing_portal/sessions',
       {
