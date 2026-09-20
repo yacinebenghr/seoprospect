@@ -4,6 +4,7 @@ import * as nodemailer from 'nodemailer';
 import { User } from '@/database/entities/user.entity';
 import { AppConfig } from '@/config/configuration';
 import { UnsubscribeService } from '@/modules/unsubscribe/unsubscribe.service';
+import { PUBLIC_ROUTES, buildPublicUrl } from '@/common/utils/public-url.util';
 
 export interface ProspectEmail {
   /** Propriétaire du lead — porte le SMTP éventuel ET le périmètre de désinscription. */
@@ -48,7 +49,7 @@ export class RecipientUnsubscribedError extends Error {
  *
  * Tout ce qui doit valoir pour CHAQUE email au prospect vit donc ici :
  *   1. la garde de désinscription (refus pur et simple) ;
- *   2. le lien de désinscription en pied de corps ;
+ *   2. le pied de corps : lien de désinscription + politique de confidentialité ;
  *   3. les en-têtes `List-Unsubscribe` / `List-Unsubscribe-Post`.
  *
  * ⚠️ Ne jamais réintroduire d'appel `sendMail`/SendGrid vers un prospect en
@@ -95,7 +96,8 @@ export class ProspectMailerService {
     // ── 2. Lien de désinscription, stable d'un email à l'autre ───────────────
     const recipient = await this.unsubscribeService.issueToken(user.id, to);
     const unsubscribeUrl = this.unsubscribeService.buildUnsubscribeUrl(recipient.unsubscribeToken);
-    const body = appendUnsubscribeFooter(email.body, unsubscribeUrl);
+    const privacyUrl = buildPublicUrl(this.config, PUBLIC_ROUTES.privacyPolicy);
+    const body = appendUnsubscribeFooter(email.body, unsubscribeUrl, privacyUrl);
 
     // ── 3. En-têtes standards ────────────────────────────────────────────────
     // `List-Unsubscribe` donne au client mail son propre bouton « Se
@@ -200,8 +202,19 @@ export class SendGridError extends Error {
  * Exporté pour être testé directement — c'est la partie du dispositif que le
  * prospect lit réellement, et la seule qui reste s'il utilise un client sans
  * support de `List-Unsubscribe`.
+ *
+ * L'ordre des deux liens n'est pas indifférent : la désinscription vient en
+ * premier, parce que c'est ce que cherche quelqu'un qui descend jusqu'ici. Le
+ * lien de confidentialité suit, sur sa propre ligne — il répond à la question
+ * « d'où sortez-vous mon adresse ? », que la page de désinscription seule ne
+ * traite pas, et son absence était le reproche récurrent fait aux emails de
+ * prospection à froid.
  */
-export function appendUnsubscribeFooter(body: string, unsubscribeUrl: string): string {
+export function appendUnsubscribeFooter(
+  body: string,
+  unsubscribeUrl: string,
+  privacyUrl: string,
+): string {
   // `trimEnd` : les messages générés par Claude finissent souvent par un ou
   // plusieurs sauts de ligne, qui produiraient un pied de page flottant loin
   // sous la signature.
@@ -209,6 +222,7 @@ export function appendUnsubscribeFooter(body: string, unsubscribeUrl: string): s
     `${body.trimEnd()}\n\n` +
     `--\n` +
     `Vous ne souhaitez plus recevoir d'emails de notre part ?\n` +
-    `Désinscription en un clic : ${unsubscribeUrl}`
+    `Désinscription en un clic : ${unsubscribeUrl}\n` +
+    `Traitement de vos données : ${privacyUrl}`
   );
 }
