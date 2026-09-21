@@ -1,13 +1,4 @@
-import {
-  Body,
-  Controller,
-  Get,
-  HttpCode,
-  Param,
-  Post,
-  UsePipes,
-  ValidationPipe,
-} from '@nestjs/common';
+import { Body, Controller, Get, HttpCode, Param, Post } from '@nestjs/common';
 import { Throttle } from '@nestjs/throttler';
 import { UnsubscribeService, UnsubscribeTarget } from './unsubscribe.service';
 import { UnsubscribeDto } from './dto/unsubscribe.dto';
@@ -50,18 +41,19 @@ export class UnsubscribeController {
    *   - le client mail lui-même, en un clic (RFC 8058), déclenché par
    *     l'en-tête `List-Unsubscribe-Post` posé par ProspectMailerService.
    *
-   * Le ValidationPipe est surchargé ici pour lever `forbidNonWhitelisted`
-   * (actif globalement, cf. main.ts) : la désinscription en un clic de Gmail
-   * poste `List-Unsubscribe=One-Click`, un champ qui n'est pas le nôtre et que
-   * la règle globale ferait rejeter en 400 — la désinscription automatique
-   * échouerait alors chez le plus gros fournisseur du marché, précisément le
-   * mode de panne du bug DISCOVERY (V29). `whitelist` reste actif : le champ
-   * étranger est ignoré, pas refusé.
+   * ⚑ La tolérance au champ `List-Unsubscribe=One-Click` que poste Gmail est
+   * portée par `@TolereChampsInconnus()` **sur `UnsubscribeDto`**, pas ici.
+   *
+   * Cette route a porté jusqu'au 21/09/2026 un
+   * `@UsePipes(new ValidationPipe({ … }))` censé lever le
+   * `forbidNonWhitelisted` global. Il ne le levait pas : **un pipe de route ne
+   * remplace pas le pipe global, les deux s'exécutent**, et le POST de Gmail
+   * repartait en 400. Ne pas réintroduire ce `@UsePipes` en croyant y gagner
+   * quelque chose — il n'apportait rien et masquait le problème.
    */
   @Post(':token')
   @HttpCode(200)
   @Throttle({ default: { limit: 20, ttl: 60_000 } })
-  @UsePipes(new ValidationPipe({ whitelist: true, transform: true }))
   unsubscribe(@Param('token') token: string, @Body() dto: UnsubscribeDto) {
     return this.unsubscribeService.unsubscribeByToken(token, dto?.reason);
   }
