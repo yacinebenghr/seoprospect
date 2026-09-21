@@ -10,12 +10,12 @@ import { JwtService } from '@nestjs/jwt';
 import { InjectRepository } from '@nestjs/typeorm';
 import { ConfigService } from '@nestjs/config';
 import { QueryFailedError, Repository } from 'typeorm';
-import * as bcrypt from 'bcrypt';
 import { randomBytes, createHash } from 'crypto';
 import { User } from '@/database/entities/user.entity';
 import { AppConfig } from '@/config/configuration';
 import { MailerService } from '@/modules/mailer/mailer.service';
 import { buildPublicUrl } from '@/common/utils/public-url.util';
+import { hashPassword, verifyPassword } from '@/common/utils/password.util';
 import {
   SignupDto,
   LoginDto,
@@ -79,7 +79,7 @@ export class AuthService {
       throw new ConflictException('Un compte existe déjà avec cette adresse email. Connectez-vous ou utilisez « Mot de passe oublié ».');
     }
 
-    const passwordHash = await bcrypt.hash(dto.password, 12);
+    const passwordHash = await hashPassword(dto.password);
     const user = this.userRepo.create({
       email: dto.email,
       passwordHash,
@@ -110,7 +110,7 @@ export class AuthService {
       throw new UnauthorizedException('Email ou mot de passe incorrect.');
     }
 
-    const valid = await bcrypt.compare(dto.password, user.passwordHash);
+    const valid = await verifyPassword(dto.password, user.passwordHash);
     if (!valid) {
       throw new UnauthorizedException('Email ou mot de passe incorrect.');
     }
@@ -186,7 +186,7 @@ export class AuthService {
       );
     }
 
-    user.passwordHash = await bcrypt.hash(dto.password, 12);
+    user.passwordHash = await hashPassword(dto.password);
     user.resetToken = null;
     user.resetTokenExpiresAt = null;
     await this.userRepo.save(user);
@@ -298,7 +298,7 @@ export class AuthService {
     const user = await this.userRepo.findOne({ where: { id: userId } });
     if (!user) throw new NotFoundException('Utilisateur introuvable');
 
-    const valid = await bcrypt.compare(currentPassword, user.passwordHash);
+    const valid = await verifyPassword(currentPassword, user.passwordHash);
     if (!valid) {
       throw new BadRequestException('Mot de passe actuel incorrect. Vérifiez et réessayez.');
     }
@@ -307,7 +307,7 @@ export class AuthService {
       throw new BadRequestException('Le nouveau mot de passe doit contenir au moins 8 caractères.');
     }
 
-    user.passwordHash = await bcrypt.hash(newPassword, 12);
+    user.passwordHash = await hashPassword(newPassword);
     await this.userRepo.save(user);
     this.logger.log(`Password changed for user ${userId}`);
   }
