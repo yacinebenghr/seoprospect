@@ -21,6 +21,10 @@
       "@/*": ["src/*"]
     }
   },
-  "include": ["src/**/*"],
+  // `test/**/*` est inclus pour que le typage et ESLint (qui s'appuie sur
+  // `parserOptions.project`) couvrent aussi les tests HTTP. La compilation de
+  // production, elle, passe par `tsconfig.build.json`, qui les exclut — sans
+  // quoi les tests atterriraient dans `dist/`.
+  "include": ["src/**/*", "test/**/*"],
   "exclude": ["node_modules", "dist"]
 }
