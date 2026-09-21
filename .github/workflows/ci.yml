@@ -60,3 +60,95 @@ jobs:
         run: pnpm test
         env:
           CI: true
+
+  # Tests au niveau HTTP : l'application NestJS complète, montée comme en
+  # production, contre un vrai PostgreSQL migré par les vraies migrations.
+  # C'est le seul étage qui exerce le pipe de validation global, les gardes et
+  # les contraintes de la base — celui qui a révélé l'échec de la
+  # désinscription en un clic de Gmail, invisible à tous les autres.
+  e2e:
+    name: Tests HTTP (e2e)
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        # Instance jetable, propre à ce job : rien à nettoyer, et aucun risque
+        # de pointer une base qui contient des données.
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        # Sans ce contrôle, les tests démarrent avant que Postgres n'accepte
+        # les connexions et sont « ignorés » — ce que le globalSetup transforme
+        # ici en échec (CI=true), mais autant ne pas provoquer le cas.
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'pnpm'
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build shared package
+        run: pnpm --filter @seoprospect/shared build
+
+      - name: Tests HTTP
+        run: pnpm --filter @seoprospect/backend test:e2e
+        env:
+          # ⚠️ CI=true rend l'absence de PostgreSQL fatale. Sans cela, un
+          # serveur indisponible ferait « passer » le job en ignorant tous les
+          # tests — le pire résultat possible pour un garde-fou.
+          CI: true
+          TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/postgres
+
+  # Le typage du frontend, que `pnpm lint` ne couvre pas : ESLint ne vérifie
+  # pas les types. Un rendu cassé par un renommage de propriété passait donc
+  # le CI sans rien déclencher.
+  frontend-types:
+    name: Typage frontend
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'pnpm'
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build shared package
+        run: pnpm --filter @seoprospect/shared build
+
+      - name: tsc --noEmit
+        run: pnpm --filter @seoprospect/frontend typecheck
+
+      # Le typage ne voit pas le rendu : une page légale peut compiler
+      # parfaitement et afficher « __TO_FILL__ » en clair à un visiteur.
+      - name: Rendu des pages légales
+        run: pnpm --filter @seoprospect/frontend verify:legal

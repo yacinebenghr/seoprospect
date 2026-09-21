@@ -6,7 +6,9 @@
     "dev": "next dev -p 3000",
     "build": "next build",
     "start": "next start",
-    "lint": "next lint"
+    "lint": "next lint",
+    "typecheck": "tsc --noEmit",
+    "verify:legal": "node ../../scripts/verifier-pages-legales.cjs"
   },
   "dependencies": {
     "@dnd-kit/core": "^6.1.0",
